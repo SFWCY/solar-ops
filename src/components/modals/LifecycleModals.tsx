@@ -13,7 +13,7 @@ import {
 } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { useRouter } from "@/router/hash-router";
-import { compressJpeg, nextId, useOps } from "@/store/ops-store";
+import { compressJpeg, computeStockBalance, nextId, useOps } from "@/store/ops-store";
 import type { Site, StockMoveLine } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
@@ -898,8 +898,26 @@ export const StockIssueModal: React.FC = () => {
             !nextIssued.has(job.siteId) &&
             !job.handoff
         );
-        if (batch.length !== pendingJobs.length) {
+        if (
+          batch.length !== pendingJobs.length ||
+          batch.some(
+            (job) => !pendingJobs.some((old) => old.siteId === job.siteId && old.kitId === job.kitId)
+          )
+        ) {
           throw new Error("安装计划或发料状态已变化，请重新核对后提交。");
+        }
+        const freshSlots = new Map<string, number>();
+        for (const job of batch) {
+          const kit = demoKits.find((k) => k.id === job.kitId);
+          if (!kit) continue;
+          for (const [sku, qty] of Object.entries(kit.amounts)) {
+            freshSlots.set(sku, (freshSlots.get(sku) || 0) + qty);
+          }
+        }
+        const freshLines: StockMoveLine[] = Array.from(freshSlots, ([sku, qty]) => ({ sku, qty }));
+        const freshBalance = computeStockBalance(next);
+        if (freshLines.some(({ sku, qty }) => qty > (freshBalance.get(sku) || 0))) {
+          throw new Error("库存已变化，本批物料无法全部出库。");
         }
         next.stockMoves.unshift({
           id: nextId(next.stockMoves, "MV-"),
@@ -910,7 +928,7 @@ export const StockIssueModal: React.FC = () => {
           team,
           operator,
           notes: notes.trim(),
-          lines: pendingLines,
+          lines: freshLines,
           siteIds: batch.map((job) => job.siteId),
         });
       });

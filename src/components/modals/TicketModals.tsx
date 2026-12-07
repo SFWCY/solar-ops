@@ -22,7 +22,7 @@ import {
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOverdueTicket } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
-import { appendLog, compressJpeg, nextId, useOps } from "@/store/ops-store";
+import { appendLog, applyTicketStatus, compressJpeg, nextId, useOps } from "@/store/ops-store";
 import type { Priority, Ticket, TicketStatus } from "@/types/ops";
 import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -533,7 +533,7 @@ export const FieldWorkModal: React.FC = () => {
     if (!open || !ticket) return;
     const draft = getDraft(ticket.id);
     setResults(
-      ticket.checks.map((_, idx) => (draft?.results || ticket.results || [])[idx] || "正常")
+      ticket.checks.map((_, idx) => (draft?.results || ticket.results || [])[idx] || "")
     );
     setNotes(draft?.notes ?? ticket.notes ?? "");
     setPhotos(draft?.photos || ticket.photos || []);
@@ -573,6 +573,13 @@ export const FieldWorkModal: React.FC = () => {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    if (
+      ticket.checks.length > 0 &&
+      ticket.checks.some((_, idx) => !["正常", "异常", "不适用"].includes(results[idx] || ""))
+    ) {
+      setError(t("请完成所有检查项的确认。"));
+      return;
+    }
     if (!notes.trim()) {
       setError(t("请填写发现的问题与处理结果。"));
       return;
@@ -587,13 +594,7 @@ export const FieldWorkModal: React.FC = () => {
         entry.results = results;
         if (isOnline) {
           const target: TicketStatus = entry.review ? "review" : "done";
-          const statusWas = entry.status;
-          entry.status = target;
-          if (target === "done") entry.completed = today;
-          appendLog(entry, `${entry.status === "done" ? "已完成" : "待验收"} · 已提交现场记录`);
-          if (statusWas !== target) {
-            // already logged nicely
-          }
+          applyTicketStatus(next, entry, target, "已提交现场记录");
         } else {
           entry.offline = { alert: alertFollowup };
           appendLog(entry, "离线现场记录已存本机");

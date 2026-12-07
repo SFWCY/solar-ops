@@ -181,6 +181,13 @@ export const RouterProvider: React.FC<{
       const nextHash = buildHashUrl(current.page, nextParams);
       if (replace) {
         history.replaceState(null, "", nextHash);
+        if (!phonePage) {
+          try {
+            sessionStorage.setItem(desktopReturnKey, nextHash);
+          } catch {
+            // ignore
+          }
+        }
         setState({ page: current.page, params: nextParams });
       } else {
         location.hash = nextHash;

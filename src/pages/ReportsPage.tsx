@@ -22,9 +22,9 @@ import { useOps } from "@/store/ops-store";
 import { StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader, PageHeader } from "@/components/ui/Card";
+import { SiteCombobox } from "@/components/ui/Combobox";
 import { EmptyState } from "@/components/ui/Feedback";
 import { FieldLabel, Input } from "@/components/ui/Input";
-import { Select } from "@/components/ui/Select";
 
 const PIE_COLORS = ["#059669", "#0284C7", "#D97706", "#7C3AED", "#E11D48", "#64748B"];
 
@@ -116,17 +116,12 @@ export const ReportsPage: React.FC = () => {
               />
             </FieldLabel>
             <FieldLabel label={t("站点范围")}>
-              <Select
+              <SiteCombobox
+                sites={db.sites}
                 value={reportSite}
-                onValueChange={setReportSite}
-                triggerClassName="w-full"
-                options={[
-                  { value: "", label: t("全部站点") },
-                  ...db.sites.slice(0, 60).map((site) => ({
-                    value: site.id,
-                    label: `${site.id} · ${t(site.name)}`,
-                  })),
-                ]}
+                onChange={setReportSite}
+                allowAll
+                allLabel={t("全部站点")}
               />
             </FieldLabel>
           </div>
@@ -136,7 +131,7 @@ export const ReportsPage: React.FC = () => {
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           {[
             { label: "登记", value: loggedCount, note: "" },
-            { label: "完工", value: doneCount, note: t("按期完成率 {0}%", completionRate) },
+            { label: "完工", value: doneCount, note: t("完工比例 {0}%", completionRate) },
             { label: "仍待办", value: openCount, note: "" },
             { label: "当前逾期", value: lateCount, note: "" },
           ].map((m) => (

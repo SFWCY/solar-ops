@@ -89,6 +89,30 @@ export function appendLog(ticket: Ticket, label: string) {
   ticket.log = [{ label, at: now() }, ...(ticket.log || [])];
 }
 
+export function applyTicketStatus(
+  next: OpsDatabase,
+  ticket: Ticket,
+  target: TicketStatus,
+  reason = ""
+) {
+  const statusWas = ticket.status;
+  if (target === "paused") ticket.resumeStatus = statusWas;
+  ticket.status = target;
+  if (target === "done") {
+    ticket.completed = today;
+    const plan = next.plans.find((entry) => entry.id === ticket.planId);
+    if (plan && plan.date === ticket.occurrence) {
+      plan.date = dayShift(plan.mode === "固定周期" ? ticket.occurrence! : today, plan.cycle);
+    }
+  } else if (statusWas === "done") {
+    ticket.completed = "";
+  }
+  appendLog(
+    ticket,
+    `${statusLabels[statusWas]} → ${statusLabels[target]}${reason ? " · " + reason : ""}`
+  );
+}
+
 export async function compressJpeg(file: File): Promise<string> {
   if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) {
     throw new Error("请选择 15 MB 以内的图片。");
@@ -283,30 +307,6 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [db, storageKey]
   );
 
-  const setTicketStatusInternal = (
-    next: OpsDatabase,
-    ticket: Ticket,
-    target: TicketStatus,
-    reason = ""
-  ) => {
-    const statusWas = ticket.status;
-    if (target === "paused") ticket.resumeStatus = statusWas;
-    ticket.status = target;
-    if (target === "done") {
-      ticket.completed = today;
-      const plan = next.plans.find((entry) => entry.id === ticket.planId);
-      if (plan && plan.date === ticket.occurrence) {
-        plan.date = dayShift(plan.mode === "固定周期" ? ticket.occurrence! : today, plan.cycle);
-      }
-    } else if (statusWas === "done") {
-      ticket.completed = "";
-    }
-    appendLog(
-      ticket,
-      `${statusLabels[statusWas]} → ${statusLabels[target]}${reason ? " · " + reason : ""}`
-    );
-  };
-
   const transitionTicket = useCallback(
     (ticketId: string, target: TicketStatus, reason = "") => {
       saveChange((next) => {
@@ -322,7 +322,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         if (!reason && !allowed[ticket.status]?.includes(target)) {
           throw new Error("当前工单状态已变化，请刷新后重试。");
         }
-        setTicketStatusInternal(next, ticket, target, reason);
+        applyTicketStatus(next, ticket, target, reason);
       });
       showToast("工单状态已更新");
     },
@@ -473,7 +473,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         for (const ticket of next.tickets.filter((item) => item.offline && item.status === "working")) {
           if (ticket.offline?.alert) ticket.followupNeeded = true;
           delete ticket.offline;
-          setTicketStatusInternal(
+          applyTicketStatus(
             next,
             ticket,
             ticket.review ? "review" : "done",

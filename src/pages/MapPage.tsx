@@ -29,6 +29,8 @@ export const MapPage: React.FC = () => {
     mode = "sites",
     k = "",
     near = "",
+    lat = "",
+    lng = "",
     radius = "10",
     when = "30",
     focus = "",
@@ -39,10 +41,13 @@ export const MapPage: React.FC = () => {
   const building = mode === "build";
   const service = mode === "service";
   const origin = useMemo(
-    () => (building || service ? null : nearbyOrigin(db, params)),
-    [building, service, db, params]
+    () => (building || service ? null : nearbyOrigin(db, { near, lat, lng })),
+    [building, service, db, near, lat, lng]
   );
-  const results = useMemo(() => computeMapItems(db, params), [db, params]);
+  const results = useMemo(
+    () => computeMapItems(db, { mode, k, near, lat, lng, radius, when, phase, term }),
+    [db, mode, k, near, lat, lng, radius, when, phase, term]
+  );
   const selectedSite = getSite(focus) || (near ? getSite(near) : undefined);
 
   const visibleList = useMemo(

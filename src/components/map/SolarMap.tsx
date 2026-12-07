@@ -31,6 +31,10 @@ interface SolarMapProps {
   onSelectSite?: (siteId: string) => void;
 }
 
+type ClusterGroupWithZoom = L.LayerGroup & {
+  zoomToShowLayer?: (layer: L.Layer, callback: () => void) => void;
+};
+
 export const SolarMap: React.FC<SolarMapProps> = ({
   items,
   mode,
@@ -43,6 +47,12 @@ export const SolarMap: React.FC<SolarMapProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const clusterGroupRef = useRef<ClusterGroupWithZoom | null>(null);
+  const markersByIdRef = useRef<Map<string, L.Marker>>(new Map());
+  const lastMapClickSiteIdRef = useRef<string | null>(null);
+  const initialFocusRef = useRef(focusId);
+  initialFocusRef.current = focusId;
+
   const { t, fmt } = useI18n();
   const { navigateHref } = useRouter();
 
@@ -58,6 +68,8 @@ export const SolarMap: React.FC<SolarMapProps> = ({
 
     let mapInstance: L.Map | null = null;
     let resizeTimer: number | undefined;
+    const markersMap = new Map<string, L.Marker>();
+    markersByIdRef.current = markersMap;
 
     (async () => {
       await import("leaflet.markercluster");
@@ -84,14 +96,19 @@ export const SolarMap: React.FC<SolarMapProps> = ({
         if (active) map.invalidateSize();
       }, 150);
 
-      const focusItem = focusId ? items.find((item) => item.site.id === focusId) : undefined;
+      const initialFocus = initialFocusRef.current;
+      const focusItem = initialFocus
+        ? items.find((item) => item.site.id === initialFocus)
+        : undefined;
       if (focusItem && coordinates(focusItem.site)) {
         map.setView([focusItem.site.lat, focusItem.site.lng], 13, { animate: false });
       } else if (origin) {
         map.setView([origin.lat, origin.lng], 11, { animate: false });
       } else if (items.length) {
         const bounds = L.latLngBounds(
-          items.filter((i) => coordinates(i.site)).map((i) => [i.site.lat!, i.site.lng!] as [number, number])
+          items
+            .filter((i) => coordinates(i.site))
+            .map((i) => [i.site.lat!, i.site.lng!] as [number, number])
         );
         if (bounds.isValid()) {
           map.fitBounds(bounds, { padding: [28, 28], maxZoom: preview ? 8 : 13, animate: false });
@@ -114,18 +131,21 @@ export const SolarMap: React.FC<SolarMapProps> = ({
 
       const MarkerClusterFactory = (
         L as unknown as {
-          markerClusterGroup?: (opts: Record<string, unknown>) => L.LayerGroup;
+          markerClusterGroup?: (opts: Record<string, unknown>) => ClusterGroupWithZoom;
         }
       ).markerClusterGroup;
 
-      const clusterGroup = MarkerClusterFactory
+      const clusterGroup: ClusterGroupWithZoom = MarkerClusterFactory
         ? MarkerClusterFactory({
             maxClusterRadius: preview ? 54 : 46,
             spiderfyOnMaxZoom: true,
             showCoverageOnHover: false,
             zoomToBoundsOnClick: true,
             animate: false,
-            iconCreateFunction(cluster: { getAllChildMarkers: () => L.Marker[]; getChildCount: () => number }) {
+            iconCreateFunction(cluster: {
+              getAllChildMarkers: () => L.Marker[];
+              getChildCount: () => number;
+            }) {
               const children = cluster.getAllChildMarkers();
               const counts: Record<BadgeTone, number> = {
                 rose: 0,
@@ -156,14 +176,24 @@ export const SolarMap: React.FC<SolarMapProps> = ({
                             : "slate";
               const count = cluster.getChildCount();
               const dim = count >= 100 ? 38 : count >= 10 ? 32 : 28;
+              const bubble = document.createElement("div");
+              bubble.style.width = `${dim}px`;
+              bubble.style.height = `${dim}px`;
+              bubble.style.background = toneHex[priorityTone];
+              bubble.style.borderRadius = "9999px";
+              bubble.style.display = "grid";
+              bubble.style.placeItems = "center";
+              bubble.textContent = fmt(count);
               return L.divIcon({
                 className: "solar-cluster",
-                html: `<div style="width:${dim}px;height:${dim}px;background:${toneHex[priorityTone]};border-radius:9999px;display:grid;place-items:center;">${fmt(count)}</div>`,
+                html: bubble.outerHTML,
                 iconSize: [dim, dim],
               });
             },
           })
         : L.layerGroup();
+
+      clusterGroupRef.current = clusterGroup;
 
       for (const item of items) {
         if (!coordinates(item.site)) continue;
@@ -180,6 +210,7 @@ export const SolarMap: React.FC<SolarMapProps> = ({
         });
 
         marker.on("click", () => {
+          lastMapClickSiteIdRef.current = item.site.id;
           if (onSelectRef.current) {
             onSelectRef.current(item.site.id);
           }
@@ -192,31 +223,70 @@ export const SolarMap: React.FC<SolarMapProps> = ({
         const nearbyHref = buildHashUrl("map", { mode: "tasks", near: item.site.id });
         const svc = mode === "service" ? serviceInfo(item.site) : null;
 
+        // Pure DOM popup construction with textContent to eliminate XSS risk
         const popupEl = document.createElement("div");
-        popupEl.innerHTML = `
-          <div style="min-width:170px">
-            <div style="font-weight:600;color:#0f172a;margin-bottom:2px">${t(item.site.name)}</div>
-            <div style="font-size:11.5px;color:#64748b;margin-bottom:6px">${item.site.id} · ${t(item.site.region)}${
-              item.tasks.length ? ` · ${fmt(item.tasks.length)} ${t("项待办")}` : ""
-            }</div>
-            ${svc ? `<div style="font-size:11.5px;margin-bottom:6px;color:#475569">${t(svc.label)}</div>` : ""}
-            <div style="display:flex;gap:10px;font-size:12px;font-weight:500">
-              <a href="${preview ? buildHashUrl("map", { focus: item.site.id }) : detailHref}" data-map-nav="1" style="color:#059669;text-decoration:none">${t(
-                preview ? "地图查看" : mode === "build" ? "施工详情" : "站点详情"
-              )}</a>
-              <a href="${nearbyHref}" data-map-nav="1" style="color:#475569;text-decoration:none">${t("附近待办")}</a>
-            </div>
-          </div>
-        `;
-        popupEl.querySelectorAll("a[data-map-nav]").forEach((anchor) => {
-          anchor.addEventListener("click", (ev) => {
-            ev.preventDefault();
-            const href = anchor.getAttribute("href");
-            if (href) navigateRef.current(href);
-          });
+        popupEl.style.minWidth = "170px";
+
+        const titleEl = document.createElement("div");
+        titleEl.style.fontWeight = "600";
+        titleEl.style.color = "#0f172a";
+        titleEl.style.marginBottom = "2px";
+        titleEl.textContent = t(item.site.name);
+        popupEl.appendChild(titleEl);
+
+        const metaEl = document.createElement("div");
+        metaEl.style.fontSize = "11.5px";
+        metaEl.style.color = "#64748b";
+        metaEl.style.marginBottom = "6px";
+        metaEl.textContent = `${item.site.id} · ${t(item.site.region)}${
+          item.tasks.length ? ` · ${fmt(item.tasks.length)} ${t("项待办")}` : ""
+        }`;
+        popupEl.appendChild(metaEl);
+
+        if (svc) {
+          const svcEl = document.createElement("div");
+          svcEl.style.fontSize = "11.5px";
+          svcEl.style.color = "#475569";
+          svcEl.style.marginBottom = "6px";
+          svcEl.textContent = t(svc.label);
+          popupEl.appendChild(svcEl);
+        }
+
+        const actionsEl = document.createElement("div");
+        actionsEl.style.display = "flex";
+        actionsEl.style.gap = "10px";
+        actionsEl.style.fontSize = "12px";
+        actionsEl.style.fontWeight = "500";
+
+        const primaryHref = preview ? buildHashUrl("map", { focus: item.site.id }) : detailHref;
+        const primaryLink = document.createElement("a");
+        primaryLink.setAttribute("href", primaryHref);
+        primaryLink.style.color = "#059669";
+        primaryLink.style.textDecoration = "none";
+        primaryLink.textContent = t(
+          preview ? "地图查看" : mode === "build" ? "施工详情" : "站点详情"
+        );
+        primaryLink.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          navigateRef.current(primaryHref);
         });
 
+        const nearbyLink = document.createElement("a");
+        nearbyLink.setAttribute("href", nearbyHref);
+        nearbyLink.style.color = "#475569";
+        nearbyLink.style.textDecoration = "none";
+        nearbyLink.textContent = t("附近待办");
+        nearbyLink.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          navigateRef.current(nearbyHref);
+        });
+
+        actionsEl.appendChild(primaryLink);
+        actionsEl.appendChild(nearbyLink);
+        popupEl.appendChild(actionsEl);
+
         marker.bindPopup(popupEl);
+        markersMap.set(item.site.id, marker);
         clusterGroup.addLayer(marker);
       }
 
@@ -226,6 +296,8 @@ export const SolarMap: React.FC<SolarMapProps> = ({
     return () => {
       active = false;
       window.clearTimeout(resizeTimer);
+      clusterGroupRef.current = null;
+      markersByIdRef.current = new Map();
       if (mapInstance) {
         try {
           mapInstance.stop();
@@ -238,7 +310,28 @@ export const SolarMap: React.FC<SolarMapProps> = ({
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, mode, preview, focusId, origin?.lat, origin?.lng, radiusKm, t, fmt]);
+  }, [items, mode, preview, origin?.lat, origin?.lng, radiusKm, t, fmt]);
+
+  useEffect(() => {
+    if (!focusId) return;
+    if (focusId === lastMapClickSiteIdRef.current) {
+      lastMapClickSiteIdRef.current = null;
+      return;
+    }
+    const marker = markersByIdRef.current.get(focusId);
+    const map = mapRef.current;
+    if (!marker || !map) return;
+
+    const cluster = clusterGroupRef.current;
+    if (cluster?.zoomToShowLayer) {
+      cluster.zoomToShowLayer(marker, () => {
+        marker.openPopup();
+      });
+    } else {
+      map.setView(marker.getLatLng(), Math.max(map.getZoom(), 13));
+      marker.openPopup();
+    }
+  }, [focusId]);
 
   return (
     <div

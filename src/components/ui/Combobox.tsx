@@ -11,12 +11,15 @@ export const SiteCombobox: React.FC<{
   value: string;
   onChange: (siteId: string) => void;
   placeholder?: string;
-}> = ({ sites, value, onChange, placeholder }) => {
+  allowAll?: boolean;
+  allLabel?: string;
+}> = ({ sites, value, onChange, placeholder, allowAll = false, allLabel }) => {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
 
   const selectedSite = useMemo(() => sites.find((s) => s.id === value), [sites, value]);
+  const resolvedAllLabel = allLabel || t("全部站点");
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -29,6 +32,9 @@ export const SiteCombobox: React.FC<{
       )
       .slice(0, 50);
   }, [sites, query, t]);
+
+  const showAllOption =
+    allowAll && (!query.trim() || resolvedAllLabel.toLowerCase().includes(query.trim().toLowerCase()));
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
@@ -44,6 +50,8 @@ export const SiteCombobox: React.FC<{
                 <span className="mr-1.5 font-mono text-xs text-slate-500">{selectedSite.id}</span>
                 <span>{t(selectedSite.name)}</span>
               </span>
+            ) : allowAll && value === "" ? (
+              <span className="truncate font-medium text-slate-700">{resolvedAllLabel}</span>
             ) : (
               <span className="text-slate-400">{placeholder || t("输入站点编号或从建议中选择")}</span>
             )}
@@ -64,7 +72,23 @@ export const SiteCombobox: React.FC<{
             autoFocus
           />
           <div className="thin-scroll mt-2 max-h-60 overflow-y-auto">
-            {filtered.length === 0 ? (
+            {showAllOption && (
+              <button
+                type="button"
+                onClick={() => {
+                  onChange("");
+                  setOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-emerald-50",
+                  value === "" && "bg-emerald-50 font-medium text-emerald-900"
+                )}
+              >
+                <span>{resolvedAllLabel}</span>
+                {value === "" && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />}
+              </button>
+            )}
+            {filtered.length === 0 && !showAllOption ? (
               <p className="py-6 text-center text-xs text-slate-500">{t("暂无匹配站点")}</p>
             ) : (
               filtered.map((site) => {

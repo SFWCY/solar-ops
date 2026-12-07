@@ -49,6 +49,8 @@ const extraDictionary = `
 检查组件外观及配电箱。|Inspect panel appearance and distribution box.|ตรวจสภาพแผงและตู้จ่ายไฟ
 等待替换件到货后继续。|Waiting for replacement parts delivery before resuming.|รออะไหล่มาถึงแล้วดำเนินการต่อ
 上午到场。|Arrive on site in the morning.|เข้าหน้างานช่วงเช้า
+请完成所有检查项的确认。|Please confirm all inspection checklist items.|โปรดยืนยันรายการตรวจสอบให้ครบทุกรายการ
+完工比例 {0}%|{0}% completed|สัดส่วนเสร็จสิ้น {0}%
 `;
 
 interface PatternEntry {
