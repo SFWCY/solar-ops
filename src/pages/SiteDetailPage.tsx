@@ -1,7 +1,7 @@
 import React from "react";
 import { ArrowUpRight, HardHat, Navigation, Plus } from "lucide-react";
 import { useI18n } from "@/i18n";
-import { coordinates, googleNavUrl, serviceInfo } from "@/lib/geo";
+import { coordinates, formatRemainingTerm, googleNavUrl, serviceInfo } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { Badge, StatusBadge } from "@/components/ui/Badge";
@@ -237,7 +237,7 @@ export const SiteDetailPage: React.FC = () => {
                 <div>
                   <dt className="text-xs text-slate-500">{t("剩余时间")}</dt>
                   <dd className="tabular-nums mt-1 font-medium text-slate-900">
-                    {svc.remaining && svc.remaining > 0 ? t("{0} 天", fmt(svc.remaining)) : "—"}
+                    {formatRemainingTerm(svc.remaining, t, fmt)}
                   </dd>
                 </div>
                 <div>

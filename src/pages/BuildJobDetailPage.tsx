@@ -1,8 +1,8 @@
-import React from "react";
-import { Check, ClipboardCheck, Navigation, Sun } from "lucide-react";
+import React, { useMemo } from "react";
+import { Camera, Check, ClipboardCheck, Navigation, Sun, Upload } from "lucide-react";
 import { buildStages, demoKits, surveyEvidence } from "@/data/seed";
 import { useI18n } from "@/i18n";
-import { coordinates, googleNavUrl, serviceInfo } from "@/lib/geo";
+import { coordinates, formatRemainingTerm, googleNavUrl, isSafePhotoSrc, serviceInfo } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader, PageHeader } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/Feedback";
+import { PhotoGallery, type PhotoItem } from "@/components/ui/PhotoGallery";
 
 export const BuildJobDetailPage: React.FC = () => {
   const { params, navigate } = useRouter();
@@ -18,6 +19,25 @@ export const BuildJobDetailPage: React.FC = () => {
 
   const job = getBuild(params.id);
   const site = getSite(params.id);
+
+  const allWorkflowPhotos = useMemo<PhotoItem[]>(() => {
+    if (!job) return [];
+    const list: PhotoItem[] = [];
+    for (const [key, label] of surveyEvidence) {
+      const p = job.survey.docPhotos?.[key];
+      if (isSafePhotoSrc(p)) list.push({ src: p!, caption: t(label) });
+    }
+    for (const entry of job.entries) {
+      const stageLabel = buildStages[entry.stage]?.label || "";
+      for (const p of entry.photos || []) {
+        if (isSafePhotoSrc(p)) list.push({ src: p, caption: t(stageLabel) });
+      }
+      if (entry.sample) {
+        list.push({ src: "./solar.jpg", caption: t(stageLabel) });
+      }
+    }
+    return list;
+  }, [job, t]);
 
   if (!job || !site) {
     return (
@@ -88,6 +108,68 @@ export const BuildJobDetailPage: React.FC = () => {
         }
       />
 
+      {/* 6-Stage Milestone Progress Strip */}
+      <Card className="p-4">
+        <ol className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+          {buildStages.map((stage, idx) => {
+            const complete = idx < job.stage || Boolean(job.handoff);
+            const current = idx === job.stage && !job.handoff;
+            return (
+              <li key={stage.label} className="flex min-w-0 flex-1 items-center gap-2 last:flex-none">
+                <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium">
+                  <span
+                    className={cn(
+                      "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border",
+                      complete && "border-emerald-300 bg-emerald-50 text-emerald-700",
+                      current && "border-4 border-emerald-600 bg-white",
+                      !complete && !current && "border-slate-300 bg-white"
+                    )}
+                  >
+                    {complete && <Check className="h-3 w-3 stroke-[2.5]" />}
+                  </span>
+                  <span className={cn("truncate", complete || current ? "text-emerald-800" : "text-slate-500")}>
+                    {t(stage.label)}
+                  </span>
+                </span>
+                {idx < buildStages.length - 1 && (
+                  <span
+                    className={cn(
+                      "hidden h-px min-w-[10px] flex-1 sm:block",
+                      complete ? "bg-emerald-300" : "bg-slate-200"
+                    )}
+                  />
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      </Card>
+
+      {/* Full-Workflow Photo Gallery Strip */}
+      {allWorkflowPhotos.length > 0 && (
+        <Card>
+          <CardHeader
+            title={
+              <span className="inline-flex items-center gap-2">
+                <Camera className="h-4 w-4 text-emerald-600" />
+                <span>{t("全流程照片画廊")}</span>
+              </span>
+            }
+            subtitle={t("点击照片查看大图")}
+            actions={
+              <Badge tone="emerald">{t("{0} 张照片", fmt(allWorkflowPhotos.length))}</Badge>
+            }
+          />
+          <div className="p-4">
+            <PhotoGallery
+              photos={allWorkflowPhotos}
+              thumbClassName="h-20 w-28"
+              downloadPrefix={site.id}
+            />
+          </div>
+        </Card>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.45fr_1fr]">
         <Card>
           <CardHeader title={t("施工与并网记录")} />
@@ -95,9 +177,13 @@ export const BuildJobDetailPage: React.FC = () => {
             {buildStages.map((stage, idx) => {
               const record = job.entries.find((item) => item.stage === idx);
               const active = idx === job.stage;
-              const photos = (record?.photos || []).filter((p) =>
-                /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p)
-              );
+              const stagePhotos: PhotoItem[] = [
+                ...(record?.photos || [])
+                  .filter((p) => isSafePhotoSrc(p))
+                  .map((src) => ({ src })),
+                ...(record?.sample ? [{ src: "./solar.jpg" }] : []),
+              ];
+
               return (
                 <div
                   key={stage.label}
@@ -112,6 +198,9 @@ export const BuildJobDetailPage: React.FC = () => {
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-semibold text-slate-900">{t(stage.label)}</span>
                       {active && <Badge tone={stage.color}>{t("当前阶段")}</Badge>}
+                      {stagePhotos.length > 0 && (
+                        <Badge tone="slate">{t("{0} 张照片", fmt(stagePhotos.length))}</Badge>
+                      )}
                     </div>
                     {idx <= job.stage && (
                       <Button
@@ -121,13 +210,14 @@ export const BuildJobDetailPage: React.FC = () => {
                           setModal({ type: "build-stage", siteId: job.siteId, stageIndex: idx })
                         }
                       >
+                        <Upload className="h-3.5 w-3.5 text-emerald-600" />
                         {t(record ? "编辑留档" : "新增留档")}
                       </Button>
                     )}
                   </div>
 
                   {record ? (
-                    <div className="mt-2 space-y-1.5 text-[13px]">
+                    <div className="mt-2 space-y-2 text-[13px]">
                       <p className="whitespace-pre-wrap text-slate-700">
                         {t(record.notes || "暂无说明")}
                       </p>
@@ -140,25 +230,12 @@ export const BuildJobDetailPage: React.FC = () => {
                           {t("资料：{0}", record.evidence.map((ev) => t(ev)).join("、"))}
                         </p>
                       )}
-                      {(photos.length > 0 || record.sample) && (
-                        <div className="flex flex-wrap gap-2 pt-1">
-                          {photos.map((photo, ix) => (
-                            <a key={ix} href={photo} download={`施工照片-${ix + 1}.jpg`}>
-                              <img
-                                src={photo}
-                                alt={`${t(stage.label)} ${t("照片 {0}", ix + 1)}`}
-                                className="h-16 w-20 rounded-md border border-slate-200 object-cover"
-                              />
-                            </a>
-                          ))}
-                          {record.sample && (
-                            <img
-                              src="./solar.jpg"
-                              alt={t("光伏现场示例照片")}
-                              className="h-16 w-20 rounded-md border border-slate-200 object-cover"
-                            />
-                          )}
-                        </div>
+                      {stagePhotos.length > 0 && (
+                        <PhotoGallery
+                          photos={stagePhotos}
+                          thumbClassName="h-18 w-24"
+                          downloadPrefix={`${site.id}-stage-${idx}`}
+                        />
                       )}
                     </div>
                   ) : (
@@ -223,17 +300,32 @@ export const BuildJobDetailPage: React.FC = () => {
               </dl>
 
               <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
-                {surveyEvidence.map(([key, label]) => (
-                  <div
-                    key={key}
-                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                  >
-                    <span className="text-slate-700">{t(label)}</span>
-                    <Badge tone={job.survey.docs[key] ? "emerald" : "slate"}>
-                      {t(job.survey.docs[key] ? "样例已登记" : "待补")}
-                    </Badge>
-                  </div>
-                ))}
+                {surveyEvidence.map(([key, label]) => {
+                  const photo = job.survey.docPhotos?.[key];
+                  const hasPhoto = isSafePhotoSrc(photo);
+                  return (
+                    <div
+                      key={key}
+                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-medium text-slate-700">{t(label)}</span>
+                        <div className="mt-0.5">
+                          <Badge tone={hasPhoto || job.survey.docs[key] ? "emerald" : "slate"}>
+                            {t(hasPhoto ? "已上传" : job.survey.docs[key] ? "样例已登记" : "待补")}
+                          </Badge>
+                        </div>
+                      </div>
+                      {hasPhoto && (
+                        <PhotoGallery
+                          photos={[{ src: photo!, caption: t(label) }]}
+                          thumbClassName="h-12 w-16"
+                          downloadPrefix={`${site.id}-${key}`}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
               <p className="text-[11.5px] text-slate-400">
                 {t("证件仅演示资料登记状态，避免填写真实身份资料。")}
@@ -282,12 +374,16 @@ export const BuildJobDetailPage: React.FC = () => {
             <CardHeader title={t("7 年运维服务期")} />
             <div className="p-4">
               {site.service ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
-                  <Badge tone={svc.shade}>{t(svc.label)}</Badge>
-                  <span className="tabular-nums text-xs text-slate-500">
-                    {site.service.start} ~ {site.service.end} ·{" "}
-                    {svc.remaining && svc.remaining > 0 ? t("剩余 {0} 天", fmt(svc.remaining)) : ""}
-                  </span>
+                <div className="space-y-2 text-[13px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone={svc.shade}>{t(svc.label)}</Badge>
+                    <span className="font-semibold text-slate-900">
+                      {formatRemainingTerm(svc.remaining, t, fmt)}
+                    </span>
+                  </div>
+                  <div className="tabular-nums text-xs text-slate-500">
+                    {site.service.start} ~ {site.service.end}
+                  </div>
                 </div>
               ) : (
                 <EmptyState

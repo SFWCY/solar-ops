@@ -1,8 +1,9 @@
 import React, { useEffect, useRef } from "react";
 import L from "leaflet";
+import { buildStages } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
-import { coordinates, mapTone, serviceInfo } from "@/lib/geo";
+import { coordinates, formatRemainingTerm, googleNavUrl, mapTone, serviceInfo } from "@/lib/geo";
 import type { BadgeTone, MapItem } from "@/types/ops";
 
 // Ensure global L is set before loading leaflet.markercluster
@@ -50,6 +51,8 @@ export const SolarMap: React.FC<SolarMapProps> = ({
   const clusterGroupRef = useRef<ClusterGroupWithZoom | null>(null);
   const markersByIdRef = useRef<Map<string, L.Marker>>(new Map());
   const lastMapClickSiteIdRef = useRef<string | null>(null);
+  const currentFocusRef = useRef<string | undefined>(focusId);
+  currentFocusRef.current = focusId;
   const initialFocusRef = useRef(focusId);
   initialFocusRef.current = focusId;
 
@@ -210,7 +213,11 @@ export const SolarMap: React.FC<SolarMapProps> = ({
         });
 
         marker.on("click", () => {
-          lastMapClickSiteIdRef.current = item.site.id;
+          if (item.site.id !== currentFocusRef.current) {
+            lastMapClickSiteIdRef.current = item.site.id;
+          } else {
+            lastMapClickSiteIdRef.current = null;
+          }
           if (onSelectRef.current) {
             onSelectRef.current(item.site.id);
           }
@@ -221,11 +228,12 @@ export const SolarMap: React.FC<SolarMapProps> = ({
             ? buildHashUrl("buildjob", { id: item.site.id })
             : buildHashUrl("site", { id: item.site.id });
         const nearbyHref = buildHashUrl("map", { mode: "tasks", near: item.site.id });
-        const svc = mode === "service" ? serviceInfo(item.site) : null;
+        const svc = serviceInfo(item.site);
+        const navHref = googleNavUrl(item.site);
 
         // Pure DOM popup construction with textContent to eliminate XSS risk
         const popupEl = document.createElement("div");
-        popupEl.style.minWidth = "170px";
+        popupEl.style.minWidth = "205px";
 
         const titleEl = document.createElement("div");
         titleEl.style.fontWeight = "600";
@@ -243,20 +251,47 @@ export const SolarMap: React.FC<SolarMapProps> = ({
         }`;
         popupEl.appendChild(metaEl);
 
-        if (svc) {
-          const svcEl = document.createElement("div");
-          svcEl.style.fontSize = "11.5px";
-          svcEl.style.color = "#475569";
-          svcEl.style.marginBottom = "6px";
-          svcEl.textContent = t(svc.label);
-          popupEl.appendChild(svcEl);
+        const statusLineEl = document.createElement("div");
+        statusLineEl.style.fontSize = "11.5px";
+        statusLineEl.style.marginBottom = "8px";
+        statusLineEl.style.padding = "4px 7px";
+        statusLineEl.style.borderRadius = "6px";
+        statusLineEl.style.background = "#f8fafc";
+        statusLineEl.style.border = "1px solid #e2e8f0";
+        statusLineEl.style.color = "#334155";
+        if (mode === "build" && item.project) {
+          const stLabel = buildStages[item.project.stage]?.label || "未施工";
+          statusLineEl.textContent = `${t("当前阶段")}：${t(stLabel)}`;
+        } else if (item.site.service) {
+          statusLineEl.textContent = `${t(svc.label)} · ${formatRemainingTerm(svc.remaining, t, fmt)}`;
+        } else {
+          statusLineEl.textContent = `${t("服务状态")}：${t(item.site.state)}`;
         }
+        popupEl.appendChild(statusLineEl);
 
         const actionsEl = document.createElement("div");
         actionsEl.style.display = "flex";
-        actionsEl.style.gap = "10px";
+        actionsEl.style.flexWrap = "wrap";
+        actionsEl.style.alignItems = "center";
+        actionsEl.style.gap = "8px";
         actionsEl.style.fontSize = "12px";
         actionsEl.style.fontWeight = "500";
+
+        if (navHref) {
+          const navBtn = document.createElement("a");
+          navBtn.setAttribute("href", navHref);
+          navBtn.setAttribute("target", "_blank");
+          navBtn.setAttribute("rel", "noopener noreferrer");
+          navBtn.style.display = "inline-flex";
+          navBtn.style.alignItems = "center";
+          navBtn.style.padding = "3px 8px";
+          navBtn.style.borderRadius = "5px";
+          navBtn.style.background = "#059669";
+          navBtn.style.color = "#ffffff";
+          navBtn.style.textDecoration = "none";
+          navBtn.textContent = t("Google 导航");
+          actionsEl.appendChild(navBtn);
+        }
 
         const primaryHref = preview ? buildHashUrl("map", { focus: item.site.id }) : detailHref;
         const primaryLink = document.createElement("a");
@@ -313,7 +348,11 @@ export const SolarMap: React.FC<SolarMapProps> = ({
   }, [items, mode, preview, origin?.lat, origin?.lng, radiusKm, t, fmt]);
 
   useEffect(() => {
-    if (!focusId) return;
+    if (!focusId) {
+      lastMapClickSiteIdRef.current = null;
+      mapRef.current?.closePopup();
+      return;
+    }
     if (focusId === lastMapClickSiteIdRef.current) {
       lastMapClickSiteIdRef.current = null;
       return;

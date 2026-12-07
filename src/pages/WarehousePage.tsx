@@ -42,6 +42,48 @@ export const WarehousePage: React.FC = () => {
 
   const formatQty = (qty: number, unit: string) => `${fmt(qty)} ${t(unit)}`;
 
+  const latestReceiptBySku = new Map<string, { date: string; qty: number }>();
+  for (const move of db.stockMoves) {
+    if (move.type !== "入库") continue;
+    for (const line of move.lines || []) {
+      const prev = latestReceiptBySku.get(line.sku);
+      if (!prev || move.date > prev.date) {
+        latestReceiptBySku.set(line.sku, { date: move.date, qty: line.qty });
+      }
+    }
+  }
+
+  const warehouseKpis = [
+    {
+      label: "物料型号总数",
+      value: fmt(db.skus.length),
+      sub: t("库存台账在管型号"),
+      tone: "text-slate-900",
+      onClick: () => setQuery({ tab: "stock", date: chosenDate }),
+    },
+    {
+      label: "低库存预警型号",
+      value: fmt(stockAlerts.length),
+      sub: stockAlerts.length > 0 ? t("需补货") : t("充足"),
+      tone: stockAlerts.length > 0 ? "text-rose-600" : "text-emerald-700",
+      onClick: () => setQuery({ tab: "stock", date: chosenDate }),
+    },
+    {
+      label: "今日计划安装户数",
+      value: fmt(dayJobs.length),
+      sub: chosenDate,
+      tone: "text-slate-900",
+      onClick: () => setQuery({ tab: "plan", date: chosenDate }),
+    },
+    {
+      label: "今日待发料户数",
+      value: fmt(pendingJobs.length),
+      sub: t("{0} 户已发料", fmt(dayJobs.filter((j) => issuedSites.has(j.siteId)).length)),
+      tone: pendingJobs.length > 0 ? "text-amber-600" : "text-emerald-700",
+      onClick: () => setQuery({ tab: "plan", date: chosenDate }),
+    },
+  ];
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -62,6 +104,24 @@ export const WarehousePage: React.FC = () => {
           </>
         }
       />
+
+      {/* Warehouse KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {warehouseKpis.map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            onClick={item.onClick}
+            className="rounded-lg border border-slate-200/90 bg-white p-3.5 text-left shadow-hairline transition-all hover:border-emerald-300"
+          >
+            <div className="text-xs font-medium text-slate-500">{t(item.label)}</div>
+            <div className={`tabular-nums mt-1 text-2xl font-semibold ${item.tone}`}>
+              {item.value}
+            </div>
+            <div className="tabular-nums mt-0.5 text-[11.5px] text-slate-500">{item.sub}</div>
+          </button>
+        ))}
+      </div>
 
       <PillTabs
         activeKey={tab}
@@ -246,6 +306,7 @@ export const WarehousePage: React.FC = () => {
                     <th className="px-4 py-2.5">{t("型号 / 物料")}</th>
                     <th className="px-4 py-2.5">{t("现存库存")}</th>
                     <th className="px-4 py-2.5">{t("库存下限")}</th>
+                    <th className="px-4 py-2.5">{t("最近进货")}</th>
                     <th className="px-4 py-2.5">{t("预警")}</th>
                     <th className="px-4 py-2.5 text-right">{t("操作")}</th>
                   </tr>
@@ -255,6 +316,7 @@ export const WarehousePage: React.FC = () => {
                     const qty = stockBalance.get(sku.id) || 0;
                     const low = qty < sku.min;
                     const ratio = Math.min(100, Math.round((qty / Math.max(1, sku.min * 2)) * 100));
+                    const latest = latestReceiptBySku.get(sku.id);
                     return (
                       <tr key={sku.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3">
@@ -274,6 +336,20 @@ export const WarehousePage: React.FC = () => {
                         </td>
                         <td className="tabular-nums px-4 py-3 text-slate-600">
                           {formatQty(sku.min, sku.unit)}
+                        </td>
+                        <td className="px-4 py-3">
+                          {latest ? (
+                            <div>
+                              <div className="tabular-nums text-xs font-medium text-slate-800">
+                                {latest.date}
+                              </div>
+                              <div className="tabular-nums text-[11.5px] text-emerald-700">
+                                +{formatQty(latest.qty, sku.unit)}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <Badge tone={low ? "rose" : "emerald"}>{t(low ? "需补货" : "充足")}</Badge>

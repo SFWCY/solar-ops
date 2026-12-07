@@ -16,7 +16,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
-import { googleNavUrl, isOpenTicket, isOverdueTicket } from "@/lib/geo";
+import { googleNavUrl, isOpenTicket, isOverdueTicket, isSafePhotoSrc } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
@@ -24,6 +24,7 @@ import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader, PageHeader } from "@/components/ui/Card";
 import { Callout, EmptyState } from "@/components/ui/Feedback";
+import { PhotoGallery } from "@/components/ui/PhotoGallery";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -53,9 +54,7 @@ export const TicketDetailPage: React.FC = () => {
   const site = getSite(ticket.siteId);
   const nav = googleNavUrl(site);
   const draft = getDraft(ticket.id);
-  const photos = (ticket.photos || []).filter((p) =>
-    /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p)
-  );
+  const photos = (ticket.photos || []).filter(isSafePhotoSrc);
 
   const stages: { key: string; label: string }[] = [
     { key: "new", label: "登记" },
@@ -368,22 +367,14 @@ export const TicketDetailPage: React.FC = () => {
                     </div>
                   )}
                   {photos.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {photos.map((photo, idx) => (
-                        <a
-                          key={idx}
-                          href={photo}
-                          download={`现场照片-${idx + 1}.jpg`}
-                          className="overflow-hidden rounded-lg border border-slate-200"
-                        >
-                          <img
-                            src={photo}
-                            alt={t("现场照片 {0}", idx + 1)}
-                            className="h-20 w-24 object-cover"
-                          />
-                        </a>
-                      ))}
-                    </div>
+                    <PhotoGallery
+                      photos={photos.map((src, idx) => ({
+                        src,
+                        caption: t("现场照片 {0}", idx + 1),
+                      }))}
+                      thumbClassName="h-20 w-24"
+                      downloadPrefix={`${ticket.id}-现场照片`}
+                    />
                   )}
                 </div>
               ) : (

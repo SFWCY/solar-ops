@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { LocateFixed } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { LocateFixed, Upload, X } from "lucide-react";
 import {
   buildStages,
   buildTeams,
@@ -49,6 +49,7 @@ export const SurveyModal: React.FC = () => {
   const [access, setAccess] = useState("");
   const [notes, setNotes] = useState("");
   const [docs, setDocs] = useState<Record<string, boolean>>({});
+  const [docPhotos, setDocPhotos] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -67,8 +68,21 @@ export const SurveyModal: React.FC = () => {
     setAccess(site?.access || "");
     setNotes(job?.survey.notes || "");
     setDocs(job?.survey.docs || {});
+    setDocPhotos(job?.survey.docPhotos || {});
     setError("");
   }, [open, job, site]);
+
+  const onDocPhotoChange = async (key: string, file: File | null) => {
+    if (!file) return;
+    setError("");
+    try {
+      const encoded = await compressJpeg(file);
+      setDocPhotos((prev) => ({ ...prev, [key]: encoded }));
+      setDocs((prev) => ({ ...prev, [key]: true }));
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
 
   const locateCurrent = () => {
     if (!navigator.geolocation) {
@@ -169,6 +183,7 @@ export const SurveyModal: React.FC = () => {
             date,
             notes: notes.trim(),
             docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, Boolean(docs[key])])),
+            docPhotos,
           },
         });
         if (!job) {
@@ -275,16 +290,62 @@ export const SurveyModal: React.FC = () => {
 
         <fieldset className="rounded-lg border border-slate-200 p-3">
           <legend className="px-1 text-xs font-medium text-slate-700">{t("样例资料")}</legend>
-          <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {surveyEvidence.map(([key, label]) => (
-              <label key={key} className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
-                <Checkbox
-                  checked={Boolean(docs[key])}
-                  onCheckedChange={(checked) => setDocs((prev) => ({ ...prev, [key]: checked }))}
-                />
-                <span>{t(label)}</span>
-              </label>
-            ))}
+          <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {surveyEvidence.map(([key, label]) => {
+              const photo = docPhotos[key];
+              return (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-slate-50/70 p-2"
+                >
+                  <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs text-slate-700">
+                    <Checkbox
+                      checked={Boolean(docs[key])}
+                      onCheckedChange={(checked) => setDocs((prev) => ({ ...prev, [key]: checked }))}
+                    />
+                    <span className="truncate">{t(label)}</span>
+                  </label>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {photo && (
+                      <div className="relative">
+                        <img
+                          src={photo}
+                          alt={t(label)}
+                          className="h-8 w-10 rounded border border-slate-200 object-cover"
+                        />
+                        <button
+                          type="button"
+                          aria-label={t("删除照片")}
+                          onClick={() =>
+                            setDocPhotos((prev) => {
+                              const next = { ...prev };
+                              delete next[key];
+                              return next;
+                            })
+                          }
+                          className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900 text-white hover:bg-rose-600"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    )}
+                    <label className="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:bg-slate-50">
+                      <Upload className="h-3 w-3 text-emerald-600" />
+                      <span>{t(photo ? "替换照片" : "上传照片")}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="sr-only"
+                        onChange={(e) => {
+                          onDocPhotoChange(key, e.target.files?.[0] || null);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </fieldset>
 
@@ -336,13 +397,13 @@ export const StageModal: React.FC = () => {
 
   const onFilesChange = async (files: FileList | null) => {
     if (!files || !files.length) return;
-    if (files.length > 3) {
-      setError(t("每条施工记录最多 3 张照片。"));
+    if (photos.length + files.length > 6) {
+      setError(t("每条施工记录最多 3 张照片。").replace("3", "6"));
       return;
     }
     try {
       const encoded = await Promise.all([...files].map(compressJpeg));
-      setPhotos(encoded);
+      setPhotos((prev) => [...prev, ...encoded].slice(0, 6));
     } catch (err) {
       setError(t((err as Error).message));
     }
@@ -430,18 +491,40 @@ export const StageModal: React.FC = () => {
           </div>
         </fieldset>
 
-        <FieldLabel
-          label={t("添加照片（最多 3 张，限测试图片）")}
-          hint={photos.length > 0 ? t("已有照片将保留，选择新文件可替换。") : undefined}
-        >
+        <FieldLabel label={t("拍照 / 上传")}>
           <Input
             type="file"
             accept="image/*"
             multiple
-            onChange={(e) => onFilesChange(e.target.files)}
+            onChange={(e) => {
+              onFilesChange(e.target.files);
+              e.target.value = "";
+            }}
             className="h-auto py-1.5"
           />
         </FieldLabel>
+
+        {photos.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {photos.map((src, i) => (
+              <div key={i} className="relative">
+                <img
+                  src={src}
+                  alt={t("现场照片 {0}", i + 1)}
+                  className="h-16 w-20 rounded-md border border-slate-200 object-cover"
+                />
+                <button
+                  type="button"
+                  aria-label={t("删除照片")}
+                  onClick={() => setPhotos((prev) => prev.filter((_, idx) => idx !== i))}
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow hover:bg-rose-600"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         <label className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
           <Checkbox checked={sample} onCheckedChange={setSample} />
@@ -845,17 +928,7 @@ export const StockIssueModal: React.FC = () => {
   const [operator, setOperator] = useState(tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setOutDate(today);
-      setOperator(tech);
-      setNotes("");
-      setError("");
-    }
-  }, [open, tech]);
-
-  if (!open) return null;
+  const initialBatchRef = useRef<{ siteId: string; kitId: string }[]>([]);
 
   const issuedSites = new Set(
     db.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
@@ -867,6 +940,30 @@ export const StockIssueModal: React.FC = () => {
       !issuedSites.has(job.siteId) &&
       !job.handoff
   );
+
+  useEffect(() => {
+    if (open) {
+      setOutDate(today);
+      setOperator(tech);
+      setNotes("");
+      setError("");
+      const curIssued = new Set(
+        db.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
+      );
+      initialBatchRef.current = db.construction
+        .filter(
+          (job) =>
+            job.installDate === date &&
+            (!team || job.team === team) &&
+            !curIssued.has(job.siteId) &&
+            !job.handoff
+        )
+        .map((j) => ({ siteId: j.siteId, kitId: j.kitId }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, date, team, tech]);
+
+  if (!open) return null;
 
   const lineSlots = new Map<string, number>();
   for (const job of pendingJobs) {
@@ -882,6 +979,10 @@ export const StockIssueModal: React.FC = () => {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    if (pendingJobs.length === 0) {
+      setError(t("当前批次已失效，没有待发料住户。"));
+      return;
+    }
     if (!validDate(outDate) || outDate > today) {
       setError(t("请填写有效的实际出库日期。"));
       return;
@@ -898,10 +999,14 @@ export const StockIssueModal: React.FC = () => {
             !nextIssued.has(job.siteId) &&
             !job.handoff
         );
+        const snapshot = initialBatchRef.current;
+        if (batch.length === 0) {
+          throw new Error("该日没有待发料住户。");
+        }
         if (
-          batch.length !== pendingJobs.length ||
+          batch.length !== snapshot.length ||
           batch.some(
-            (job) => !pendingJobs.some((old) => old.siteId === job.siteId && old.kitId === job.kitId)
+            (job) => !snapshot.some((old) => old.siteId === job.siteId && old.kitId === job.kitId)
           )
         ) {
           throw new Error("安装计划或发料状态已变化，请重新核对后提交。");
@@ -915,6 +1020,9 @@ export const StockIssueModal: React.FC = () => {
           }
         }
         const freshLines: StockMoveLine[] = Array.from(freshSlots, ([sku, qty]) => ({ sku, qty }));
+        if (freshLines.length === 0) {
+          throw new Error("该日没有待发料住户。");
+        }
         const freshBalance = computeStockBalance(next);
         if (freshLines.some(({ sku, qty }) => qty > (freshBalance.get(sku) || 0))) {
           throw new Error("库存已变化，本批物料无法全部出库。");
@@ -950,6 +1058,15 @@ export const StockIssueModal: React.FC = () => {
           <Callout tone="warn">
             {t("以下型号缺货：{0}。本批出库未保存，补货后可重试。", shortages.map((s) => s.sku).join("、"))}
           </Callout>
+          <div className="flex justify-end">
+            <Button variant="primary" onClick={closeModal}>
+              {t("关闭")}
+            </Button>
+          </div>
+        </div>
+      ) : pendingJobs.length === 0 ? (
+        <div className="space-y-4">
+          <Callout tone="warn">{t("当前批次已失效，没有待发料住户。")}</Callout>
           <div className="flex justify-end">
             <Button variant="primary" onClick={closeModal}>
               {t("关闭")}

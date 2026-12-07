@@ -134,6 +134,7 @@ export interface ConstructionSurvey {
   date: string;
   notes: string;
   docs: Record<string, boolean>;
+  docPhotos?: Record<string, string>;
 }
 
 export interface ConstructionStageEntry {
@@ -197,6 +198,7 @@ export interface OpsDatabase {
 }
 
 export interface WorkDraft {
+  version?: number;
   notes: string;
   photos: string[];
   alert: boolean;

@@ -4,6 +4,7 @@ import { buildStages } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import {
   computeMapItems,
+  formatRemainingTerm,
   googleNavUrl,
   isOpenTicket,
   nearbyOrigin,
@@ -113,6 +114,68 @@ export const MapPage: React.FC = () => {
     slate: "bg-slate-400",
   };
 
+  const baseResults = useMemo(
+    () => computeMapItems(db, { mode, k, near, lat, lng, radius, when, phase: "", term: "" }),
+    [db, mode, k, near, lat, lng, radius, when]
+  );
+
+  const statusChips = useMemo(() => {
+    if (building) {
+      return buildStages.map((st, idx) => {
+        const count = baseResults.filter((item) => getBuild(item.site.id)?.stage === idx).length;
+        return {
+          key: String(idx),
+          label: st.label,
+          tone: st.color,
+          count,
+          active: phase === String(idx),
+          onClick: () => setQuery({ phase: phase === String(idx) ? "" : String(idx) }),
+        };
+      });
+    }
+    if (service) {
+      const defs = [
+        { key: "emerald", label: "服务期内", tone: "emerald" },
+        { key: "amber", label: "90 天内到期", tone: "amber" },
+        { key: "rose", label: "已到期", tone: "rose" },
+        { key: "slate", label: "未登记或待生效", tone: "slate" },
+      ] as const;
+      return defs.map((d) => ({
+        key: d.key,
+        label: d.label,
+        tone: d.tone,
+        count: baseResults.filter((item) => serviceInfo(item.site).shade === d.key).length,
+        active: term === d.key,
+        onClick: () => setQuery({ term: term === d.key ? "" : d.key }),
+      }));
+    }
+    return [
+      {
+        key: "all",
+        label: "全部",
+        tone: "emerald",
+        count: baseResults.length,
+        active: !k,
+        onClick: () => setQuery({ k: "" }),
+      },
+      {
+        key: "inspect",
+        label: "待巡检",
+        tone: "amber",
+        count: baseResults.filter((item) => item.tasks.some((tk) => tk.type === "巡检")).length,
+        active: k === "inspect",
+        onClick: () => setQuery({ k: k === "inspect" ? "" : "inspect" }),
+      },
+      {
+        key: "repair",
+        label: "待维修",
+        tone: "rose",
+        count: baseResults.filter((item) => item.tasks.some((tk) => tk.type !== "巡检")).length,
+        active: k === "repair",
+        onClick: () => setQuery({ k: k === "repair" ? "" : "repair" }),
+      },
+    ];
+  }, [building, service, baseResults, getBuild, phase, term, k, setQuery]);
   const selectedNav = googleNavUrl(selectedSite);
   const selectedBuild = selectedSite ? getBuild(selectedSite.id) : undefined;
   const selectedService = selectedSite ? serviceInfo(selectedSite) : null;
@@ -137,6 +200,27 @@ export const MapPage: React.FC = () => {
         }
         className="mb-1"
       />
+
+      {/* Status Distribution Summary Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        {statusChips.map((chip) => (
+          <button
+            key={chip.key}
+            type="button"
+            onClick={chip.onClick}
+            className={cn(
+              "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+              chip.active
+                ? "border-emerald-600 bg-emerald-50 text-emerald-900"
+                : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+            )}
+          >
+            <span className={`h-2 w-2 rounded-full ${toneDot[chip.tone] || "bg-slate-400"}`} />
+            <span>{t(chip.label)}</span>
+            <span className="tabular-nums font-semibold text-slate-900">{fmt(chip.count)}</span>
+          </button>
+        ))}
+      </div>
 
       {/* Full-Height Split Map Workbench */}
       <div
@@ -281,8 +365,37 @@ export const MapPage: React.FC = () => {
                     {t(buildStages[selectedBuild.stage]?.label || "")}
                   </Badge>
                 )}
-                {service && selectedService && (
-                  <Badge tone={selectedService.shade}>{t(selectedService.label)}</Badge>
+                {selectedService && (selectedSite.service || service) && (
+                  <div className="space-y-1.5 rounded-lg border border-slate-100 bg-slate-50/70 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge tone={selectedService.shade}>{t(selectedService.label)}</Badge>
+                      <span className="tabular-nums text-xs font-semibold text-slate-900">
+                        {formatRemainingTerm(selectedService.remaining, t, fmt)}
+                      </span>
+                    </div>
+                    {selectedSite.service && (
+                      <>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-slate-200/80">
+                          <div
+                            className={`h-full rounded-full ${
+                              selectedService.shade === "rose"
+                                ? "bg-rose-500"
+                                : selectedService.shade === "amber"
+                                  ? "bg-amber-500"
+                                  : "bg-emerald-600"
+                            }`}
+                            style={{ width: `${selectedService.progressPct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span>{t("7 年运维期")}</span>
+                          <span className="tabular-nums">
+                            {t("到期 {0}", selectedSite.service.end)}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
                 )}
 
                 <div className="flex flex-wrap gap-2">
@@ -291,7 +404,7 @@ export const MapPage: React.FC = () => {
                       href={selectedNav}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700"
                     >
                       <Navigation className="h-3.5 w-3.5" />
                       {t("Google 导航")}

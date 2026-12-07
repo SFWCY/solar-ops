@@ -1,11 +1,12 @@
 import React, { useMemo } from "react";
-import { Map as MapIcon, Plus } from "lucide-react";
+import { Camera, Map as MapIcon, Plus } from "lucide-react";
 import { buildStages, buildTeams } from "@/data/seed";
 import { useI18n } from "@/i18n";
+import { isSafePhotoSrc } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
-import type { BadgeTone } from "@/types/ops";
+import type { BadgeTone, ConstructionJob } from "@/types/ops";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, PageHeader } from "@/components/ui/Card";
@@ -23,8 +24,20 @@ const stageBarColors: Record<BadgeTone, string> = {
   rose: "bg-rose-500",
 };
 
+function countJobPhotos(job: ConstructionJob): number {
+  const docCount = Object.values(job.survey.docPhotos || {}).filter((p) => isSafePhotoSrc(p)).length;
+  const stageCount = job.entries.reduce(
+    (sum, entry) =>
+      sum +
+      (entry.photos || []).filter((p) => isSafePhotoSrc(p)).length +
+      (entry.sample ? 1 : 0),
+    0
+  );
+  return docCount + stageCount;
+}
+
 export const BuildPage: React.FC = () => {
-  const { params, navigate, setQuery } = useRouter();
+  const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
   const { db, getSite, setModal } = useOps();
 
@@ -131,6 +144,39 @@ export const BuildPage: React.FC = () => {
         })}
       </div>
 
+      {/* Team Summary Strip */}
+      {!phonePage && (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          {buildTeams.map((tm) => {
+            const teamJobs = db.construction.filter((j) => j.team === tm);
+            const activeTeam = team === tm;
+            const readyHandoff = teamJobs.filter((j) => j.stage === 5 && !j.handoff).length;
+            return (
+              <button
+                key={tm}
+                type="button"
+                onClick={() => setQuery({ team: activeTeam ? "" : tm })}
+                className={cn(
+                  "flex items-center justify-between gap-3 rounded-lg border bg-white px-3.5 py-2.5 text-left shadow-hairline transition-colors hover:border-emerald-300",
+                  activeTeam ? "border-emerald-500 bg-emerald-50/40" : "border-slate-200/90"
+                )}
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-[13px] font-semibold text-slate-900">{t(tm)}</div>
+                  <div className="mt-0.5 text-xs text-slate-500">
+                    {t("{0} 户", fmt(teamJobs.length))}
+                    {readyHandoff > 0 ? ` · ${t("并网通过待移交")} ${fmt(readyHandoff)}` : ""}
+                  </div>
+                </div>
+                <Badge tone={activeTeam ? "emerald" : "slate"}>
+                  {t(activeTeam ? "启用" : "按阶段筛选")}
+                </Badge>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-3.5">
           <SearchInput
@@ -170,6 +216,39 @@ export const BuildPage: React.FC = () => {
 
         {jobs.length === 0 ? (
           <EmptyState message={t("当前条件下没有住户记录")} />
+        ) : phonePage ? (
+          <div className="divide-y divide-slate-100">
+            {jobs.map((job) => {
+              const site = getSite(job.siteId);
+              if (!site) return null;
+              const stage = buildStages[job.stage];
+              const photoCount = countJobPhotos(job);
+              return (
+                <button
+                  key={job.siteId}
+                  type="button"
+                  onClick={() => navigate("buildjob", { id: job.siteId })}
+                  className="flex w-full items-start justify-between gap-3 p-3.5 text-left transition-colors hover:bg-slate-50"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-semibold text-slate-900">
+                      {t(site.name)}
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-500">
+                      <span className="font-mono">{site.id}</span> · {t(job.team || "待安排")}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <Badge tone={stage?.color || "slate"}>{t(stage?.label || "未登记建设")}</Badge>
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                        <Camera className="h-3 w-3" />
+                        {t("{0} 张照片", fmt(photoCount))}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full whitespace-nowrap text-left text-[13px]">
@@ -177,6 +256,8 @@ export const BuildPage: React.FC = () => {
                 <tr>
                   <th className="px-4 py-2.5">{t("住户 / 站点")}</th>
                   <th className="px-4 py-2.5">{t("当前阶段")}</th>
+                  <th className="px-4 py-2.5">{t("工序进度")}</th>
+                  <th className="px-4 py-2.5">{t("现场留档照片")}</th>
                   <th className="px-4 py-2.5">{t("安装大队")}</th>
                   <th className="px-4 py-2.5">{t("计划安装日")}</th>
                   <th className="px-4 py-2.5">{t("移交运维")}</th>
@@ -187,6 +268,8 @@ export const BuildPage: React.FC = () => {
                   const site = getSite(job.siteId);
                   if (!site) return null;
                   const stage = buildStages[job.stage];
+                  const photoCount = countJobPhotos(job);
+                  const stepPct = Math.round(((job.stage + 1) / buildStages.length) * 100);
                   return (
                     <tr
                       key={job.siteId}
@@ -201,6 +284,25 @@ export const BuildPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-3">
                         <Badge tone={stage?.color || "slate"}>{t(stage?.label || "未登记建设")}</Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className={cn("h-full rounded-full", stageBarColors[stage?.color || "slate"])}
+                              style={{ width: `${stepPct}%` }}
+                            />
+                          </div>
+                          <span className="tabular-nums text-xs text-slate-500">
+                            {job.stage + 1}/{buildStages.length}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                          <Camera className="h-3.5 w-3.5 text-emerald-600" />
+                          <span className="tabular-nums">{t("{0} 张照片", fmt(photoCount))}</span>
+                        </span>
                       </td>
                       <td className="px-4 py-3 text-slate-700">{t(job.team || "待安排")}</td>
                       <td className="tabular-nums px-4 py-3 text-slate-700">

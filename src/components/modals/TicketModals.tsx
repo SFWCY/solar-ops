@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Undo2,
   UserRoundPlus,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -31,6 +32,7 @@ import { SiteCombobox } from "@/components/ui/Combobox";
 import { Dialog } from "@/components/ui/Dialog";
 import { Callout } from "@/components/ui/Feedback";
 import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
+import { PhotoGallery } from "@/components/ui/PhotoGallery";
 import { Select } from "@/components/ui/Select";
 import { Sheet } from "@/components/ui/Sheet";
 
@@ -171,6 +173,13 @@ export const TicketDrawer: React.FC = () => {
           <div className="rounded-lg border border-slate-200 p-3.5">
             <div className="mb-1.5 text-xs font-medium text-slate-500">{t("现场记录")}</div>
             <p className="whitespace-pre-wrap text-[13px] text-slate-700">{t(ticket.notes)}</p>
+          </div>
+        )}
+
+        {ticket.photos && ticket.photos.length > 0 && (
+          <div className="rounded-lg border border-slate-200 p-3.5">
+            <div className="mb-2 text-xs font-medium text-slate-500">{t("现场照片")}</div>
+            <PhotoGallery photos={ticket.photos} thumbClassName="h-16 w-20" />
           </div>
         )}
 
@@ -517,7 +526,7 @@ export const FieldWorkModal: React.FC = () => {
     saveChange,
     showToast,
   } = useOps();
-  const { t, fmt } = useI18n();
+  const { t } = useI18n();
 
   const open = modal.type === "work";
   const ticket = open ? getTicket(modal.ticketId) : undefined;
@@ -526,14 +535,19 @@ export const FieldWorkModal: React.FC = () => {
   const [notes, setNotes] = useState("");
   const [photos, setPhotos] = useState<string[]>([]);
   const [alertFollowup, setAlertFollowup] = useState(false);
+  const [legacyDraftHint, setLegacyDraftHint] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !ticket) return;
     const draft = getDraft(ticket.id);
+    const isLegacyDraft = Boolean(draft && draft.version !== 2 && ticket.checks.length > 0);
+    setLegacyDraftHint(isLegacyDraft);
     setResults(
-      ticket.checks.map((_, idx) => (draft?.results || ticket.results || [])[idx] || "")
+      isLegacyDraft
+        ? ticket.checks.map(() => "")
+        : ticket.checks.map((_, idx) => (draft?.results || ticket.results || [])[idx] || "")
     );
     setNotes(draft?.notes ?? ticket.notes ?? "");
     setPhotos(draft?.photos || ticket.photos || []);
@@ -545,15 +559,15 @@ export const FieldWorkModal: React.FC = () => {
 
   const onFilesChange = async (files: FileList | null) => {
     if (!files || !files.length) return;
-    if (files.length > 3) {
-      setError(t("每份记录最多保存 3 张照片。"));
+    if (photos.length + files.length > 6) {
+      setError(t("每份记录最多保存 3 张照片。").replace("3", "6"));
       return;
     }
     setBusy(true);
     setError("");
     try {
       const encoded = await Promise.all([...files].map(compressJpeg));
-      setPhotos(encoded);
+      setPhotos((prev) => [...prev, ...encoded].slice(0, 6));
     } catch (err) {
       setError(t((err as Error).message));
     } finally {
@@ -563,7 +577,8 @@ export const FieldWorkModal: React.FC = () => {
 
   const handleSaveDraft = () => {
     try {
-      writeDraft(ticket.id, { notes, photos, alert: alertFollowup, results });
+      writeDraft(ticket.id, { version: 2, notes, photos, alert: alertFollowup, results });
+      setLegacyDraftHint(false);
       showToast("现场草稿已保存在此浏览器");
     } catch (err) {
       setError(t((err as Error).message));
@@ -588,7 +603,9 @@ export const FieldWorkModal: React.FC = () => {
       const isOnline = navigator.onLine;
       saveChange((next) => {
         const entry = next.tickets.find((item) => item.id === ticket.id);
-        if (!entry) return;
+        if (!entry || entry.status !== "working" || entry.offline) {
+          throw new Error("当前工单状态已变化，请刷新后重试。");
+        }
         entry.notes = notes.trim();
         entry.photos = photos;
         entry.results = results;
@@ -615,6 +632,9 @@ export const FieldWorkModal: React.FC = () => {
   return (
     <Dialog open={open} onOpenChange={(v) => !v && closeModal()} title={t("填写现场记录")}>
       <form onSubmit={handleSubmit} className="space-y-4">
+        {legacyDraftHint && (
+          <Callout tone="warn">{t("原草稿来自旧版本，请重新确认下方检查项。")}</Callout>
+        )}
         {ticket.checks.length > 0 && (
           <div className="space-y-2.5">
             {ticket.checks.map((check, idx) => (
@@ -662,17 +682,15 @@ export const FieldWorkModal: React.FC = () => {
           />
         </FieldLabel>
 
-        <FieldLabel
-          label={t("拍照或选择图片（最多 3 张）")}
-          hint={
-            photos.length > 0 ? t("保留已有 {0} 张，重新选图会替换。", fmt(photos.length)) : undefined
-          }
-        >
+        <FieldLabel label={t("拍照 / 上传")}>
           <Input
             type="file"
             accept="image/*"
             multiple
-            onChange={(e) => onFilesChange(e.target.files)}
+            onChange={(e) => {
+              onFilesChange(e.target.files);
+              e.target.value = "";
+            }}
             className="h-auto py-1.5"
           />
         </FieldLabel>
@@ -680,16 +698,28 @@ export const FieldWorkModal: React.FC = () => {
         {photos.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {photos.map((src, i) => (
-              <img
-                key={i}
-                src={src}
-                alt={t("现场照片 {0}", i + 1)}
-                className="h-16 w-20 rounded-md border border-slate-200 object-cover"
-              />
+              <div key={i} className="relative">
+                <img
+                  src={src}
+                  alt={t("现场照片 {0}", i + 1)}
+                  className="h-16 w-20 rounded-md border border-slate-200 object-cover"
+                />
+                <button
+                  type="button"
+                  aria-label={t("删除照片")}
+                  onClick={() => setPhotos((prev) => prev.filter((_, idx) => idx !== i))}
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow hover:bg-rose-600"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
             ))}
           </div>
         )}
 
+        {legacyDraftHint && (
+          <Callout tone="warn">{t("原草稿来自旧版本，请重新确认下方检查项。")}</Callout>
+        )}
         {ticket.checks.length > 0 && (
           <label className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
             <Checkbox checked={alertFollowup} onCheckedChange={setAlertFollowup} />

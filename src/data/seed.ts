@@ -311,128 +311,197 @@ export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
     }
   }
 
-  if (data.lifecycleVersion === 1) return data;
+  // Compensate stuck active recurring plans whose current occurrence already has a completed ticket
+  for (const plan of data.plans || []) {
+    if (!plan.active) continue;
+    const completedForCurrent = (data.tickets || []).find(
+      (tk) => tk.planId === plan.id && tk.occurrence === plan.date && tk.status === "done"
+    );
+    if (completedForCurrent) {
+      plan.date = dayShift(
+        plan.mode === "固定周期" ? completedForCurrent.occurrence! : completedForCurrent.completed || today,
+        plan.cycle
+      );
+    }
+  }
 
-  const tracks: [string, string, number, number, number, number, string, number][] = [
-    ["金穗农舍", "巴蜀府", 12.702, 99.908, 0, 0, "house-6", 0],
-    ["南田屋顶", "碧武里府", 12.782, 99.917, 0, 1, "house-10", 0],
-    ["莲塘农户", "巴蜀府", 12.659, 99.883, 0, 0, "house-6", 1],
-    ["沙堤住户", "碧武里府", 12.752, 99.967, 1, 1, "house-6", -1],
-    ["芒果园屋顶", "碧武里府", 13.006, 99.923, 2, 2, "house-10", -6],
-    ["青竹小屋", "巴蜀府", 12.684, 99.918, 3, 0, "house-6", -12],
-    ["风铃农舍", "碧武里府", 12.82, 99.924, 4, 1, "house-10", -18],
-    ["朝露屋顶", "碧武里府", 12.907, 99.956, 5, 2, "house-6", -24],
-    ["雨树住户", "巴蜀府", 12.618, 99.92, 5, 0, "house-10", -32],
-  ];
+  if (!data.lifecycleVersion || data.lifecycleVersion < 1) {
+    const tracks: [string, string, number, number, number, number, string, number][] = [
+      ["金穗农舍", "巴蜀府", 12.702, 99.908, 0, 0, "house-6", 0],
+      ["南田屋顶", "碧武里府", 12.782, 99.917, 0, 1, "house-10", 0],
+      ["莲塘农户", "巴蜀府", 12.659, 99.883, 0, 0, "house-6", 1],
+      ["沙堤住户", "碧武里府", 12.752, 99.967, 1, 1, "house-6", -1],
+      ["芒果园屋顶", "碧武里府", 13.006, 99.923, 2, 2, "house-10", -6],
+      ["青竹小屋", "巴蜀府", 12.684, 99.918, 3, 0, "house-6", -12],
+      ["风铃农舍", "碧武里府", 12.82, 99.924, 4, 1, "house-10", -18],
+      ["朝露屋顶", "碧武里府", 12.907, 99.956, 5, 2, "house-6", -24],
+      ["雨树住户", "巴蜀府", 12.618, 99.92, 5, 0, "house-10", -32],
+    ];
 
-  const knownIds = new Set(data.sites.map((site) => site.id));
-  const jobs: ConstructionJob[] = tracks.map(([name, region, lat, lng, stage, team, kitId, visit], index) => {
-    let suffix = 1301 + index;
-    while (knownIds.has("PV-" + suffix)) suffix += tracks.length;
-    const siteId = "PV-" + suffix;
-    knownIds.add(siteId);
-    const kit = demoKits.find((entry) => entry.id === kitId)!;
-    const transferred = index === tracks.length - 1;
-    data.sites.push({
-      id: siteId,
-      name,
-      region,
-      type: "农户屋顶",
-      capacity: kit.capacity,
-      lat,
-      lng,
-      owner: transferred ? "阿南" : "",
-      access: "沿示例道路从南侧入户。",
-      state: transferred ? "在管" : "待移交",
-      date: stage >= 2 ? d(visit + 1) : "",
-      contact: "演示住户 " + (index + 1),
-      phone: "",
-      address: region + "（演示定位）",
-      equipment: [],
-      ...(transferred ? { service: makeService(d(-8), "施工移交") } : {}),
+    const knownIds = new Set(data.sites.map((site) => site.id));
+    const jobs: ConstructionJob[] = tracks.map(([name, region, lat, lng, stage, team, kitId, visit], index) => {
+      let suffix = 1301 + index;
+      while (knownIds.has("PV-" + suffix)) suffix += tracks.length;
+      const siteId = "PV-" + suffix;
+      knownIds.add(siteId);
+      const kit = demoKits.find((entry) => entry.id === kitId)!;
+      const transferred = index === tracks.length - 1;
+      data.sites.push({
+        id: siteId,
+        name,
+        region,
+        type: "农户屋顶",
+        capacity: kit.capacity,
+        lat,
+        lng,
+        owner: transferred ? "阿南" : "",
+        access: "沿示例道路从南侧入户。",
+        state: transferred ? "在管" : "待移交",
+        date: stage >= 2 ? d(visit + 1) : "",
+        contact: "演示住户 " + (index + 1),
+        phone: "",
+        address: region + "（演示定位）",
+        equipment: [],
+        ...(transferred ? { service: makeService(d(-8), "施工移交") } : {}),
+      });
+
+      const entries = Array.from({ length: stage + 1 }, (_, position) => ({
+        stage: position,
+        date: d(Math.min(0, visit + position)),
+        author: buildTeams[team],
+        notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
+        photos: [],
+        evidence: position ? [buildStages[position].evidence[0]] : [],
+      }));
+
+      return {
+        siteId,
+        stage,
+        team: buildTeams[team],
+        installDate: d(visit),
+        kitId,
+        survey: {
+          meter: "DEMO-MTR-" + (index + 301),
+          date: d(Math.min(-1, visit - 2)),
+          notes: "现场确认屋面和入户位置。",
+          docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, true])),
+        },
+        entries,
+        handoff: transferred ? { date: d(-8), owner: "阿南" } : null,
+      };
     });
 
-    const entries = Array.from({ length: stage + 1 }, (_, position) => ({
-      stage: position,
-      date: d(Math.min(0, visit + position)),
-      author: buildTeams[team],
-      notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
-      photos: [],
-      evidence: position ? [buildStages[position].evidence[0]] : [],
+    const baseStock = [168, 12, 1, 20, 10];
+    const moves: StockMove[] = seedSkus.map((sku, index) => ({
+      id: "MV-" + (index + 1),
+      date: d(-40),
+      type: "期初",
+      operator: "林伟",
+      lines: [{ sku: sku.id, qty: baseStock[index] }],
+      notes: "虚构库存期初结存",
     }));
 
-    return {
-      siteId,
-      stage,
-      team: buildTeams[team],
-      installDate: d(visit),
-      kitId,
-      survey: {
-        meter: "DEMO-MTR-" + (index + 301),
-        date: d(Math.min(-1, visit - 2)),
-        notes: "现场确认屋面和入户位置。",
-        docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, true])),
-      },
-      entries,
-      handoff: transferred ? { date: d(-8), owner: "阿南" } : null,
-    };
-  });
-
-  const baseStock = [168, 12, 1, 20, 10];
-  const moves: StockMove[] = seedSkus.map((sku, index) => ({
-    id: "MV-" + (index + 1),
-    date: d(-40),
-    type: "期初",
-    operator: "林伟",
-    lines: [{ sku: sku.id, qty: baseStock[index] }],
-    notes: "虚构库存期初结存",
-  }));
-
-  moves.push({
-    id: "MV-6",
-    date: d(-3),
-    type: "入库",
-    operator: "林伟",
-    lines: [
-      { sku: "PV-550", qty: 56 },
-      { sku: "INV-6", qty: 6 },
-    ],
-    notes: "演示采购入库",
-  });
-
-  for (const job of jobs.filter((entry) => entry.stage > 0)) {
-    const kit = demoKits.find((entry) => entry.id === job.kitId)!;
-    for (const [sku, qty] of Object.entries(kit.amounts)) {
-      const opening = moves.find((entry) => entry.type === "期初" && entry.lines[0].sku === sku);
-      if (opening) opening.lines[0].qty += qty;
-    }
     moves.push({
-      id: "MV-" + (moves.length + 1),
-      date: job.installDate,
-      type: "出库",
+      id: "MV-6",
+      date: d(-3),
+      type: "入库",
       operator: "林伟",
-      team: job.team,
-      siteIds: [job.siteId],
-      lines: Object.entries(kit.amounts).map(([sku, qty]) => ({ sku, qty })),
-      notes: "演示安装发料",
+      lines: [
+        { sku: "PV-550", qty: 56 },
+        { sku: "INV-6", qty: 6 },
+      ],
+      notes: "演示采购入库",
     });
+
+    for (const job of jobs.filter((entry) => entry.stage > 0)) {
+      const kit = demoKits.find((entry) => entry.id === job.kitId)!;
+      for (const [sku, qty] of Object.entries(kit.amounts)) {
+        const opening = moves.find((entry) => entry.type === "期初" && entry.lines[0].sku === sku);
+        if (opening) opening.lines[0].qty += qty;
+      }
+      moves.push({
+        id: "MV-" + (moves.length + 1),
+        date: job.installDate,
+        type: "出库",
+        operator: "林伟",
+        team: job.team,
+        siteIds: [job.siteId],
+        lines: Object.entries(kit.amounts).map(([sku, qty]) => ({ sku, qty })),
+        notes: "演示安装发料",
+      });
+    }
+
+    data.construction = jobs;
+    data.skus = structuredClone(seedSkus);
+    data.stockMoves = moves.reverse();
+
+    for (const [index, start] of [
+      [0, dayShift(today, -400)],
+      [1, dayShift(today, -505)],
+      [2, dayShift(today, -600)],
+      [7, dayShift(today, -2500)],
+      [8, dayShift(today, -2600)],
+    ] as const) {
+      const site = data.sites.find((entry) => entry.id === "PV-" + String(index + 1).padStart(4, "0"));
+      if (site && !site.service) site.service = makeService(start, "演示补录");
+    }
+    data.lifecycleVersion = 1;
   }
 
-  data.construction = jobs;
-  data.skus = structuredClone(seedSkus);
-  data.stockMoves = moves.reverse();
+  if ((data.lifecycleVersion ?? 1) < 2) {
+    // 1. Populate 7-year O&M service terms for all active sites lacking one
+    data.sites.forEach((site, idx) => {
+      if (site.state === "在管" && !site.service) {
+        const bucket = idx % 22;
+        const daysAgo =
+          bucket === 0
+            ? 2565 + ((idx * 11) % 135) // expired (~4.5%)
+            : bucket === 1
+              ? 2475 + ((idx * 13) % 72) // expiring within 90 days (~4.5%)
+              : 120 + ((idx * 89) % 2230); // in active term (~91%)
+        site.service = makeService(dayShift(today, -daysAgo), "合同起算");
+      }
+    });
 
-  for (const [index, start] of [
-    [0, dayShift(today, -400)],
-    [1, dayShift(today, -505)],
-    [2, dayShift(today, -600)],
-    [7, dayShift(today, -2500)],
-    [8, dayShift(today, -2600)],
-  ] as const) {
-    const site = data.sites.find((entry) => entry.id === "PV-" + String(index + 1).padStart(4, "0"));
-    if (site && !site.service) site.service = makeService(start, "演示补录");
+    // 2. Populate realistic documentary field photos across construction stages & surveys
+    const stagePhotoMap: Record<number, string[]> = {
+      0: ["./photos/materials-delivery.jpg"],
+      1: ["./photos/roof-install.jpg", "./photos/materials-delivery.jpg"],
+      2: ["./photos/inverter-wiring.jpg", "./photos/roof-install.jpg"],
+      3: ["./photos/bidirectional-meter.jpg"],
+      4: ["./photos/bidirectional-meter.jpg", "./photos/inverter-wiring.jpg"],
+      5: ["./photos/roof-install.jpg", "./photos/inverter-wiring.jpg"],
+    };
+
+    for (const job of data.construction || []) {
+      if (job.survey && !job.survey.docPhotos) {
+        job.survey.docPhotos = {
+          frontPhoto: "./photos/house-front.jpg",
+          doorPhoto: "./photos/house-number.jpg",
+        };
+      }
+      for (const entry of job.entries || []) {
+        if ((!entry.photos || entry.photos.length === 0) && stagePhotoMap[entry.stage]) {
+          entry.photos = [...stagePhotoMap[entry.stage]];
+        }
+      }
+    }
+
+    // 3. Populate realistic field photos on seeded review & completed tickets
+    for (const ticket of data.tickets || []) {
+      if ((ticket.status === "review" || ticket.status === "done") && (!ticket.photos || ticket.photos.length === 0)) {
+        if (ticket.type === "设备更换") {
+          ticket.photos = ["./photos/bidirectional-meter.jpg"];
+        } else if (ticket.type === "故障维修" || ticket.type === "专项检查") {
+          ticket.photos = ["./photos/inverter-wiring.jpg"];
+        } else {
+          ticket.photos = ["./photos/roof-install.jpg", "./photos/inverter-wiring.jpg"];
+        }
+      }
+    }
+
+    data.lifecycleVersion = 2;
   }
 
-  data.lifecycleVersion = 1;
   return data;
 }

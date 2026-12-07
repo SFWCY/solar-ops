@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { Download, MoreHorizontal, Plus, Sun, Upload } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { exportSitesWorkbook } from "@/lib/excel";
-import { serviceInfo } from "@/lib/geo";
+import { formatRemainingTerm, serviceInfo } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { Badge } from "@/components/ui/Badge";
@@ -197,8 +197,10 @@ export const SitesPage: React.FC = () => {
                         ) : (
                           <div>
                             <Badge tone={svc.shade}>{t(svc.label)}</Badge>
-                            <div className="tabular-nums mt-1 text-[11.5px] text-slate-500">
-                              {t("到期 {0}", site.service!.end)}
+                            <div className="tabular-nums mt-1 text-[11.5px] font-medium text-slate-700">
+                              {svc.remaining > 0
+                                ? t("剩余 {0}", formatRemainingTerm(svc.remaining, t, fmt))
+                                : t("到期 {0}", site.service!.end)}
                             </div>
                           </div>
                         )}

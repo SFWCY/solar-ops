@@ -29,9 +29,9 @@ import {
   Warehouse,
   Wrench,
 } from "lucide-react";
-import { d, today } from "@/data/seed";
+import { buildStages, d, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
-import { computeMapItems, isOpenTicket, isOverdueTicket } from "@/lib/geo";
+import { computeMapItems, isOpenTicket, isOverdueTicket, serviceInfo } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
@@ -216,6 +216,50 @@ export const OverviewPage: React.FC = () => {
     },
   ];
 
+  const stageBarBg: Record<string, string> = {
+    slate: "bg-slate-400",
+    amber: "bg-amber-500",
+    sky: "bg-sky-500",
+    teal: "bg-teal-500",
+    violet: "bg-violet-500",
+    emerald: "bg-emerald-600",
+  };
+
+  const buildCounts = useMemo(
+    () =>
+      buildStages.map((st, idx) => ({
+        stage: idx,
+        label: st.label,
+        color: st.color,
+        count: db.construction.filter((j) => j.stage === idx).length,
+      })),
+    [db.construction]
+  );
+  const totalBuildJobs = db.construction.length || 1;
+  const documentedJobs = useMemo(
+    () =>
+      db.construction.filter(
+        (j) =>
+          Object.keys(j.survey?.docPhotos || {}).length > 0 ||
+          Object.values(j.entries || {}).some((e) => (e.photos || []).length > 0)
+      ).length,
+    [db.construction]
+  );
+
+  const serviceBreakdown = useMemo(() => {
+    const defs = [
+      { key: "emerald", label: "服务期内", bg: "bg-emerald-600" },
+      { key: "amber", label: "90 天内到期", bg: "bg-amber-500" },
+      { key: "rose", label: "已到期", bg: "bg-rose-600" },
+      { key: "slate", label: "未登记或待生效", bg: "bg-slate-400" },
+    ] as const;
+    return defs.map((def) => ({
+      ...def,
+      count: activeSites.filter((s) => serviceInfo(s).shade === def.key).length,
+    }));
+  }, [activeSites]);
+  const totalActiveSites = activeSites.length || 1;
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -273,6 +317,99 @@ export const OverviewPage: React.FC = () => {
             </button>
           );
         })}
+      </div>
+
+      {/* Panoramic Lifecycle Overview: Pre-Construction -> 7-Year O&M */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Card className="p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">{t("勘查与施工全景")}</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {t("{0} 户施工建档 · {1} 户已留存现场照片", fmt(db.construction.length), fmt(documentedJobs))}
+              </p>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => navigate("build")}>
+              {t("施工管理")}
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+          <div className="mt-3 flex h-2.5 overflow-hidden rounded-full bg-slate-100">
+            {buildCounts.map((st) =>
+              st.count > 0 ? (
+                <div
+                  key={st.stage}
+                  title={`${t(st.label)}: ${fmt(st.count)}`}
+                  className={stageBarBg[st.color] || "bg-slate-400"}
+                  style={{ width: `${(st.count / totalBuildJobs) * 100}%` }}
+                />
+              ) : null
+            )}
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {buildCounts.map((st) => (
+              <button
+                key={st.stage}
+                type="button"
+                onClick={() => navigate("build", { stage: String(st.stage) })}
+                className="flex items-center justify-between rounded-md border border-slate-200/80 px-2.5 py-1.5 text-left text-xs transition-colors hover:border-emerald-300 hover:bg-slate-50"
+              >
+                <span className="flex items-center gap-1.5 truncate text-slate-700">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${stageBarBg[st.color] || "bg-slate-400"}`} />
+                  <span className="truncate">{t(st.label)}</span>
+                </span>
+                <span className="tabular-nums ml-1 font-semibold text-slate-900">
+                  {fmt(st.count)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </Card>
+
+        <Card className="p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">{t("7 年运维全景")}</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {t("{0} 个在管站点服务期分布", fmt(activeSites.length))}
+              </p>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => navigate("map", { mode: "service" })}>
+              {t("7 年服务期地图")}
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+          <div className="mt-3 flex h-2.5 overflow-hidden rounded-full bg-slate-100">
+            {serviceBreakdown.map((item) =>
+              item.count > 0 ? (
+                <div
+                  key={item.key}
+                  title={`${t(item.label)}: ${fmt(item.count)}`}
+                  className={item.bg}
+                  style={{ width: `${(item.count / totalActiveSites) * 100}%` }}
+                />
+              ) : null
+            )}
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {serviceBreakdown.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => navigate("map", { mode: "service", term: item.key })}
+                className="flex items-center justify-between rounded-md border border-slate-200/80 px-2.5 py-1.5 text-left text-xs transition-colors hover:border-emerald-300 hover:bg-slate-50"
+              >
+                <span className="flex items-center gap-1.5 truncate text-slate-700">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${item.bg}`} />
+                  <span className="truncate">{t(item.label)}</span>
+                </span>
+                <span className="tabular-nums ml-1 font-semibold text-slate-900">
+                  {fmt(item.count)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </Card>
       </div>
 
       {/* Primary Split Dispatch Console */}

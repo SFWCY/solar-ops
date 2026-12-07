@@ -63,6 +63,33 @@ export function serviceInfo(site: Site | undefined): {
   };
 }
 
+export function isSafePhotoSrc(src: string | undefined | null): boolean {
+  if (!src || typeof src !== "string") return false;
+  return (
+    /^\.\/photos\/[a-z0-9-]+\.jpg$/i.test(src) ||
+    /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(src)
+  );
+}
+
+export function formatRemainingTerm(
+  days: number | null,
+  t: (s: string, ...a: (string | number)[]) => string,
+  fmt: (n: number) => string
+): string {
+  if (days === null) return t("未登记服务期");
+  if (days <= 0) return t("已到期");
+  if (days < 60) return t("剩余 {0} 天", fmt(days));
+  const years = Math.floor(days / 365);
+  const months = Math.floor((days % 365) / 30);
+  if (years > 0 && months > 0) {
+    return t("剩余 {0} 年 {1} 个月", fmt(years), fmt(months));
+  }
+  if (years > 0) {
+    return t("剩余 {0} 年", fmt(years));
+  }
+  return t("剩余 {0} 个月", fmt(Math.max(1, months)));
+}
+
 export function isOpenTicket(ticket: Ticket): boolean {
   return !["done", "cancelled"].includes(ticket.status);
 }

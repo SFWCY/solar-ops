@@ -51,6 +51,33 @@ const extraDictionary = `
 上午到场。|Arrive on site in the morning.|เข้าหน้างานช่วงเช้า
 请完成所有检查项的确认。|Please confirm all inspection checklist items.|โปรดยืนยันรายการตรวจสอบให้ครบทุกรายการ
 完工比例 {0}%|{0}% completed|สัดส่วนเสร็จสิ้น {0}%
+合同起算|Contract start|เริ่มตามสัญญา
+剩余 {0} 年 {1} 个月|{0}y {1}m left|เหลือ {0} ปี {1} เดือน
+剩余 {0} 年|{0}y left|เหลือ {0} ปี
+剩余 {0} 个月|{0}m left|เหลือ {0} เดือน
+查看原图|View full size|ดูภาพขนาดเต็ม
+上传照片|Upload photo|อัปโหลดรูป
+替换照片|Replace photo|เปลี่ยนรูป
+删除照片|Remove photo|ลบรูป
+{0} 张照片|{0} photos|{0} รูป
+工序进度|Stage progress|ความคืบหน้าขั้นตอน
+最近进货|Latest receipt|รับเข้าล่าสุด
+物料型号总数|Material SKUs|รุ่นวัสดุทั้งหมด
+今日计划安装户数|Planned installs today|นัดติดตั้งวันนี้
+今日待发料户数|Pending material issues|รอเบิกวัสดุวันนี้
+勘查与施工全景|Construction pipeline overview|ภาพรวมสำรวจและติดตั้ง
+7 年运维全景|7-Year O&M term health|ภาพรวมระยะบริการ 7 ปี
+现场留档照片|Field documentation photos|รูปถ่ายหลักฐานหน้างาน
+原草稿来自旧版本，请重新确认下方检查项。|Draft was saved in an earlier version. Please re-confirm the inspection checklist below.|ฉบับร่างมาจากเวอร์ชันก่อนหน้า โปรดยืนยันรายการตรวจด้านล่างอีกครั้ง
+当前批次已失效，没有待发料住户。|This batch is no longer pending issue.|รายการเบิกชุดนี้เปลี่ยนสถานะแล้ว ไม่มีครัวเรือนรอเบิก
+全流程照片画廊|Full-workflow photo gallery|แกลเลอรีรูปถ่ายตลอดกระบวนการ
+点击照片查看大图|Click photo to enlarge|คลิกรูปเพื่อขยายดู
+全部照片|All photos|รูปทั้งหมด
+按安装大队汇总|Summary by installation team|สรุปตามทีมติดตั้ง
+拍照 / 上传|Photo / upload|ถ่ายรูป / อัปโหลด
+运维剩余时间|Remaining O&M term|เวลาบริการคงเหลือ
+未上传|Not uploaded|ยังไม่อัปโหลด
+已上传|Uploaded|อัปโหลดแล้ว
 `;
 
 interface PatternEntry {
