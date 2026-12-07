@@ -1,0 +1,983 @@
+import React, { useEffect, useState } from "react";
+import { LocateFixed } from "lucide-react";
+import {
+  buildStages,
+  buildTeams,
+  demoKits,
+  makeService,
+  now,
+  people,
+  surveyEvidence,
+  today,
+  validDate,
+} from "@/data/seed";
+import { useI18n } from "@/i18n";
+import { useRouter } from "@/router/hash-router";
+import { compressJpeg, nextId, useOps } from "@/store/ops-store";
+import type { Site, StockMoveLine } from "@/types/ops";
+import { Button } from "@/components/ui/Button";
+import { Checkbox } from "@/components/ui/Checkbox";
+import { Dialog } from "@/components/ui/Dialog";
+import { Callout } from "@/components/ui/Feedback";
+import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
+import { Select } from "@/components/ui/Select";
+
+export const SurveyModal: React.FC = () => {
+  const { db, modal, closeModal, getBuild, getSite, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+  const { navigate } = useRouter();
+
+  const open = modal.type === "build-survey";
+  const siteId = open ? modal.siteId : undefined;
+  const job = siteId ? getBuild(siteId) : undefined;
+  const site = siteId ? getSite(siteId) : undefined;
+  const issued = Boolean(
+    job && db.stockMoves.some((move) => move.type === "出库" && move.siteIds?.includes(job.siteId))
+  );
+
+  const [name, setName] = useState("");
+  const [contact, setContact] = useState("");
+  const [region, setRegion] = useState("");
+  const [meter, setMeter] = useState("");
+  const [date, setDate] = useState(today);
+  const [team, setTeam] = useState("");
+  const [installDate, setInstallDate] = useState("");
+  const [kitId, setKitId] = useState(demoKits[0].id);
+  const [lat, setLat] = useState("");
+  const [lng, setLng] = useState("");
+  const [address, setAddress] = useState("");
+  const [access, setAccess] = useState("");
+  const [notes, setNotes] = useState("");
+  const [docs, setDocs] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setName(site?.name || "");
+    setContact(site?.contact || "");
+    setRegion(site?.region || "");
+    setMeter(job?.survey.meter || "");
+    setDate(job?.survey.date || today);
+    setTeam(job?.team || "");
+    setInstallDate(job?.installDate || "");
+    setKitId(job?.kitId || demoKits[0].id);
+    setLat(site?.lat != null ? String(site.lat) : "");
+    setLng(site?.lng != null ? String(site.lng) : "");
+    setAddress(site?.address || "");
+    setAccess(site?.access || "");
+    setNotes(job?.survey.notes || "");
+    setDocs(job?.survey.docs || {});
+    setError("");
+  }, [open, job, site]);
+
+  const locateCurrent = () => {
+    if (!navigator.geolocation) {
+      showToast("当前浏览器不支持定位。");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setLat(coords.latitude.toFixed(6));
+        setLng(coords.longitude.toFixed(6));
+        showToast("已填写当前位置坐标");
+      },
+      () => showToast("无法获取当前位置。可以手动输入坐标或从站点发起附近查询。"),
+      { timeout: 11000, maximumAge: 60000 }
+    );
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!name.trim() || !contact.trim() || !region.trim() || !meter.trim()) {
+      setError(t("请输入站点、区域、住户姓名和电表号。"));
+      return;
+    }
+    if (!validDate(date) || (installDate && !validDate(installDate))) {
+      setError(t("请填写有效日期。"));
+      return;
+    }
+    const latNum = Number(lat);
+    const lngNum = Number(lng);
+    if (
+      !lat.trim() ||
+      !lng.trim() ||
+      Math.abs(latNum) > 90 ||
+      Math.abs(lngNum) > 180 ||
+      !Number.isFinite(latNum + lngNum)
+    ) {
+      setError(t("请填写有效的经纬度。"));
+      return;
+    }
+
+    try {
+      const savedId = saveChange((next) => {
+        const record = job
+          ? next.construction.find((item) => item.siteId === job.siteId)!
+          : {
+              siteId: nextId(next.sites, "PV-", 0, 4),
+              stage: 0,
+              team: "",
+              installDate: "",
+              kitId,
+              survey: { meter: "", date, notes: "", docs: {} },
+              entries: [],
+              handoff: null,
+            };
+        const hasIssued = next.stockMoves.some(
+          (move) => move.type === "出库" && move.siteIds?.includes(record.siteId)
+        );
+        const effectiveKitId = hasIssued ? record.kitId : kitId;
+        const kit = demoKits.find((k) => k.id === effectiveKitId);
+        if (!kit) throw new Error("请选择套件。");
+
+        const target: Site = site
+          ? next.sites.find((item) => item.id === site.id)!
+          : {
+              id: record.siteId,
+              name: "",
+              region: "",
+              type: "农户屋顶",
+              capacity: kit.capacity,
+              lat: latNum,
+              lng: lngNum,
+              owner: "",
+              access: "",
+              state: "待移交",
+              date: "",
+              contact: "",
+              phone: "",
+              address: "",
+              equipment: [],
+            };
+        Object.assign(target, {
+          name: name.trim(),
+          contact: contact.trim(),
+          region: region.trim(),
+          lat: latNum,
+          lng: lngNum,
+          capacity: kit.capacity,
+          address: address.trim(),
+          access: access.trim(),
+        });
+        Object.assign(record, {
+          team,
+          installDate,
+          kitId: effectiveKitId,
+          survey: {
+            meter: meter.trim(),
+            date,
+            notes: notes.trim(),
+            docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, Boolean(docs[key])])),
+          },
+        });
+        if (!job) {
+          next.sites.unshift(target);
+          next.construction.unshift(record);
+        }
+        return record.siteId;
+      });
+      closeModal();
+      showToast("勘查记录已保存");
+      navigate("buildjob", { id: savedId });
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => !v && closeModal()}
+      title={t(job ? "编辑勘查和安装排期" : "新增住户勘查")}
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <p className="text-xs text-slate-500">
+          {t("请使用虚构住户资料。身份证、户口本及房屋影像用样例登记状态体验。")}
+        </p>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("站点名称")} required>
+            <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
+          </FieldLabel>
+          <FieldLabel label={t("住户姓名（演示）")} required>
+            <Input value={contact} onChange={(e) => setContact(e.target.value)} maxLength={45} required />
+          </FieldLabel>
+          <FieldLabel label={t("区域 / 府")} required>
+            <Input value={region} onChange={(e) => setRegion(e.target.value)} maxLength={40} required />
+          </FieldLabel>
+          <FieldLabel label={t("电表号（演示）")} required>
+            <Input value={meter} onChange={(e) => setMeter(e.target.value)} maxLength={45} required />
+          </FieldLabel>
+          <FieldLabel label={t("勘查日期")} required>
+            <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
+          </FieldLabel>
+          <FieldLabel label={t("安装大队")}>
+            <Select
+              value={team}
+              onValueChange={setTeam}
+              triggerClassName="w-full"
+              options={[
+                { value: "", label: t("待安排") },
+                ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
+              ]}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("计划安装日")}>
+            <Input type="date" value={installDate} onChange={(e) => setInstallDate(e.target.value)} />
+          </FieldLabel>
+          <FieldLabel label={t("物料套件")}>
+            <Select
+              value={kitId}
+              onValueChange={setKitId}
+              disabled={issued}
+              triggerClassName="w-full"
+              options={demoKits.map((k) => ({ value: k.id, label: t(k.name) }))}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("纬度")} required>
+            <Input
+              type="number"
+              min="-90"
+              max="90"
+              step="any"
+              value={lat}
+              onChange={(e) => setLat(e.target.value)}
+              required
+            />
+          </FieldLabel>
+          <FieldLabel label={t("经度")} required>
+            <Input
+              type="number"
+              min="-180"
+              max="180"
+              step="any"
+              value={lng}
+              onChange={(e) => setLng(e.target.value)}
+              required
+            />
+          </FieldLabel>
+          <div className="sm:col-span-2">
+            <Button variant="secondary" size="sm" onClick={locateCurrent}>
+              <LocateFixed className="h-3.5 w-3.5" />
+              {t("采集当前位置")}
+            </Button>
+          </div>
+          <FieldLabel label={t("详细地址")}>
+            <Input value={address} onChange={(e) => setAddress(e.target.value)} maxLength={150} />
+          </FieldLabel>
+          <FieldLabel label={t("到达说明")}>
+            <Input value={access} onChange={(e) => setAccess(e.target.value)} maxLength={300} />
+          </FieldLabel>
+          <FieldLabel label={t("勘查记录")} className="sm:col-span-2">
+            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={650} />
+          </FieldLabel>
+        </div>
+
+        <fieldset className="rounded-lg border border-slate-200 p-3">
+          <legend className="px-1 text-xs font-medium text-slate-700">{t("样例资料")}</legend>
+          <div className="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {surveyEvidence.map(([key, label]) => (
+              <label key={key} className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
+                <Checkbox
+                  checked={Boolean(docs[key])}
+                  onCheckedChange={(checked) => setDocs((prev) => ({ ...prev, [key]: checked }))}
+                />
+                <span>{t(label)}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("保存")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const StageModal: React.FC = () => {
+  const { modal, closeModal, getBuild, tech, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+
+  const open = modal.type === "build-stage";
+  const job = open ? getBuild(modal.siteId) : undefined;
+  const stageIndex = open ? modal.stageIndex : 0;
+  const stage = buildStages[stageIndex];
+  const current = job?.entries.find((item) => item.stage === stageIndex);
+  const advance = Boolean(job && stageIndex > job.stage);
+
+  const [date, setDate] = useState(today);
+  const [author, setAuthor] = useState(tech);
+  const [notes, setNotes] = useState("");
+  const [evidence, setEvidence] = useState<string[]>([]);
+  const [photos, setPhotos] = useState<string[]>([]);
+  const [sample, setSample] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open || !job || !stage) return;
+    setDate(current?.date || today);
+    setAuthor(current?.author || tech);
+    setNotes(current?.notes || "");
+    setEvidence(current?.evidence || []);
+    setPhotos(current?.photos || []);
+    setSample(Boolean(current?.sample));
+    setError("");
+  }, [open, job, stage, current, tech]);
+
+  if (!open || !job || !stage) return null;
+
+  const onFilesChange = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    if (files.length > 3) {
+      setError(t("每条施工记录最多 3 张照片。"));
+      return;
+    }
+    try {
+      const encoded = await Promise.all([...files].map(compressJpeg));
+      setPhotos(encoded);
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!notes.trim() || !validDate(date) || date > today) {
+      setError(t("请填写说明和实际记录日期。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        const project = next.construction.find((item) => item.siteId === job.siteId)!;
+        if (advance && project.stage !== stageIndex - 1) {
+          throw new Error("施工阶段已更新，请刷新后重试。");
+        }
+        const record = {
+          stage: stageIndex,
+          date,
+          notes: notes.trim(),
+          photos,
+          evidence,
+          sample,
+          author,
+          ...(current ? { updated: today } : {}),
+        };
+        const slot = project.entries.findIndex((item) => item.stage === stageIndex);
+        if (slot < 0) project.entries.push(record);
+        else project.entries[slot] = record;
+        if (advance) project.stage = stageIndex;
+        if (stageIndex === 2) {
+          const s = next.sites.find((item) => item.id === job.siteId);
+          if (s) s.date = date;
+        }
+      });
+      closeModal();
+      showToast(advance ? t("阶段已更新 · {0}", t(stage.label)) : "工序留档已保存");
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => !v && closeModal()}
+      title={t(advance ? "进入阶段 · {0}" : "编辑留档 · {0}", t(stage.label))}
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("记录日期")} required>
+            <Input type="date" value={date} max={today} onChange={(e) => setDate(e.target.value)} required />
+          </FieldLabel>
+          <FieldLabel label={t("登记人员")} required>
+            <Select
+              value={author}
+              onValueChange={setAuthor}
+              triggerClassName="w-full"
+              options={[...people, ...buildTeams].map((p) => ({ value: p, label: t(p) }))}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("施工说明")} required className="sm:col-span-2">
+            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={1600} required />
+          </FieldLabel>
+        </div>
+
+        <fieldset className="rounded-lg border border-slate-200 p-3">
+          <legend className="px-1 text-xs font-medium text-slate-700">{t("工序资料")}</legend>
+          <div className="mt-1 space-y-2">
+            {stage.evidence.map((label) => (
+              <label key={label} className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
+                <Checkbox
+                  checked={evidence.includes(label)}
+                  onCheckedChange={(checked) =>
+                    setEvidence((prev) =>
+                      checked ? [...prev, label] : prev.filter((item) => item !== label)
+                    )
+                  }
+                />
+                <span>{t(label)}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <FieldLabel
+          label={t("添加照片（最多 3 张，限测试图片）")}
+          hint={photos.length > 0 ? t("已有照片将保留，选择新文件可替换。") : undefined}
+        >
+          <Input
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={(e) => onFilesChange(e.target.files)}
+            className="h-auto py-1.5"
+          />
+        </FieldLabel>
+
+        <label className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
+          <Checkbox checked={sample} onCheckedChange={setSample} />
+          <span>{t("附上光伏现场示例照片")}</span>
+        </label>
+
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("保存")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const HandoffModal: React.FC = () => {
+  const { modal, closeModal, getBuild, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+  const { navigate } = useRouter();
+
+  const open = modal.type === "build-handoff";
+  const job = open ? getBuild(modal.siteId) : undefined;
+  const approved = job?.entries.find((e) => e.stage === 5)?.date || "";
+
+  const [owner, setOwner] = useState<string>(people[1]);
+  const [date, setDate] = useState(today);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setOwner(people[1]);
+      setDate(today);
+      setError("");
+    }
+  }, [open]);
+
+  if (!open || !job || job.stage !== 5 || job.handoff) return null;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!validDate(date) || (approved && date < approved) || date > today) {
+      setError(t("移交日期需在并网通过日与今天之间。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        const project = next.construction.find((item) => item.siteId === job.siteId)!;
+        if (project.stage !== 5 || project.handoff) {
+          throw new Error("当前站点已移交，或并网阶段已变化。");
+        }
+        const site = next.sites.find((item) => item.id === job.siteId)!;
+        project.handoff = { date, owner };
+        Object.assign(site, {
+          state: "在管",
+          owner,
+          service: makeService(date, "施工移交"),
+        });
+      });
+      closeModal();
+      showToast("站点已移交，7 年服务期已建立");
+      navigate("site", { id: job.siteId });
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => !v && closeModal()} title={t("并网审核通过 · 移交运维")}>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("运维负责人")} required>
+            <Select
+              value={owner}
+              onValueChange={setOwner}
+              triggerClassName="w-full"
+              options={people.map((p) => ({ value: p, label: t(p) }))}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("服务开始日期")} required>
+            <Input
+              type="date"
+              value={date}
+              min={approved}
+              max={today}
+              onChange={(e) => setDate(e.target.value)}
+              required
+            />
+          </FieldLabel>
+        </div>
+        <p className="text-xs text-slate-500">
+          {t("沿用同一站点档案。演示以移交日期起算 7 个自然年，合同口径待确认。")}
+        </p>
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("保存")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const ServiceTermModal: React.FC = () => {
+  const { modal, closeModal, getSite, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+
+  const open = modal.type === "service-edit";
+  const site = open ? getSite(modal.siteId) : undefined;
+
+  const [start, setStart] = useState(today);
+  const [source, setSource] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open && site) {
+      setStart(site.service?.start || today);
+      setSource("");
+      setError("");
+    }
+  }, [open, site]);
+
+  if (!open || !site || site.state === "待移交") return null;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const year = Number(start.slice(0, 4));
+    if (!validDate(start) || year < 1900 || year > 9992 || !source.trim()) {
+      setError(t("请输入有效的服务开始日期和依据。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        const target = next.sites.find((item) => item.id === site.id);
+        if (target) target.service = makeService(start, source.trim());
+      });
+      closeModal();
+      showToast("运维服务期已保存");
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => !v && closeModal()} title={t("登记 7 年运维服务期")}>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("合同确认的服务开始日")} required>
+            <Input type="date" value={start} onChange={(e) => setStart(e.target.value)} required />
+          </FieldLabel>
+          <FieldLabel label={t("补录依据 / 调整原因")} required>
+            <Input value={source} onChange={(e) => setSource(e.target.value)} maxLength={120} required />
+          </FieldLabel>
+        </div>
+        <p className="text-xs text-slate-500">{t("系统按开始日计算 7 个自然年的到期日期。")}</p>
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("保存")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const SkuModal: React.FC = () => {
+  const { db, modal, closeModal, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+  const { navigate } = useRouter();
+
+  const open = modal.type === "sku-form";
+  const existing = open && modal.skuId ? db.skus.find((s) => s.id === modal.skuId) : undefined;
+
+  const [id, setId] = useState("");
+  const [model, setModel] = useState("");
+  const [unit, setUnit] = useState("");
+  const [min, setMin] = useState("0");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setId(existing?.id || "");
+    setModel(existing?.model || "");
+    setUnit(existing?.unit || "");
+    setMin(String(existing?.min ?? 0));
+    setError("");
+  }, [open, existing]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const key = id.trim().toUpperCase();
+    const minNum = Number(min);
+    if (!/^[A-Z0-9-]{1,24}$/.test(key) || !model.trim() || !unit.trim() || !Number.isSafeInteger(minNum) || minNum < 0) {
+      setError(t("请填写有效的编码、型号、单位和库存下限。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        const stored = next.skus.find((entry) => entry.id === key);
+        if (stored && !existing) throw new Error("此物料编码已存在。");
+        if (
+          stored &&
+          stored.unit !== unit.trim() &&
+          next.stockMoves.some((move) => move.lines.some((line) => line.sku === key))
+        ) {
+          throw new Error("该型号已有流水，计量单位须继续沿用。");
+        }
+        if (stored) Object.assign(stored, { model: model.trim(), unit: unit.trim(), min: minNum });
+        else next.skus.push({ id: key, model: model.trim(), unit: unit.trim(), min: minNum });
+      });
+      closeModal();
+      showToast("物料型号已保存");
+      navigate("warehouse", { tab: "stock" });
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => !v && closeModal()}
+      title={t(existing ? "编辑物料型号" : "新增物料型号")}
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("物料编码")} required>
+            <Input
+              value={id}
+              onChange={(e) => setId(e.target.value)}
+              readOnly={Boolean(existing)}
+              maxLength={24}
+              required
+            />
+          </FieldLabel>
+          <FieldLabel label={t("名称及型号")} required>
+            <Input value={model} onChange={(e) => setModel(e.target.value)} maxLength={60} required />
+          </FieldLabel>
+          <FieldLabel label={t("单位")} required>
+            <Input value={unit} onChange={(e) => setUnit(e.target.value)} maxLength={10} required />
+          </FieldLabel>
+          <FieldLabel label={t("最低库存")} required>
+            <Input
+              type="number"
+              min="0"
+              step="1"
+              max="1000000"
+              value={min}
+              onChange={(e) => setMin(e.target.value)}
+              required
+            />
+          </FieldLabel>
+        </div>
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("保存")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const StockReceiveModal: React.FC = () => {
+  const { db, modal, closeModal, tech, saveChange, showToast } = useOps();
+  const { t } = useI18n();
+  const { navigate } = useRouter();
+
+  const open = modal.type === "stock-receive";
+  const [sku, setSku] = useState("");
+  const [qty, setQty] = useState("");
+  const [date, setDate] = useState(today);
+  const [operator, setOperator] = useState(tech);
+  const [notes, setNotes] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setSku(modal.skuId || db.skus[0]?.id || "");
+    setQty("");
+    setDate(today);
+    setOperator(tech);
+    setNotes("");
+    setError("");
+  }, [open, modal, db.skus, tech]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const qtyNum = Number(qty);
+    if (!Number.isSafeInteger(qtyNum) || qtyNum <= 0 || !validDate(date) || date > today) {
+      setError(t("请填写有效的进货日期和数量。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        if (!next.skus.some((item) => item.id === sku)) {
+          throw new Error("该型号不可用。");
+        }
+        next.stockMoves.unshift({
+          id: nextId(next.stockMoves, "MV-"),
+          type: "入库",
+          date,
+          createdAt: now(),
+          notes: notes.trim(),
+          operator,
+          lines: [{ sku, qty: qtyNum }],
+        });
+      });
+      closeModal();
+      showToast("进货已入库并更新结存");
+      navigate("warehouse", { tab: "stock" });
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => !v && closeModal()} title={t("登记进货入库")}>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <FieldLabel label={t("物料型号")} required>
+            <Select
+              value={sku}
+              onValueChange={setSku}
+              triggerClassName="w-full"
+              options={db.skus.map((s) => ({
+                value: s.id,
+                label: `${s.id} · ${t(s.model)}（${t(s.unit)}）`,
+              }))}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("进货数量")} required>
+            <Input
+              type="number"
+              min="1"
+              max="1000000"
+              step="1"
+              value={qty}
+              onChange={(e) => setQty(e.target.value)}
+              required
+            />
+          </FieldLabel>
+          <FieldLabel label={t("进货日期")} required>
+            <Input type="date" value={date} max={today} onChange={(e) => setDate(e.target.value)} required />
+          </FieldLabel>
+          <FieldLabel label={t("经手人")} required>
+            <Select
+              value={operator}
+              onValueChange={setOperator}
+              triggerClassName="w-full"
+              options={people.map((p) => ({ value: p, label: t(p) }))}
+            />
+          </FieldLabel>
+          <FieldLabel label={t("批次或备注")} className="sm:col-span-2">
+            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={400} />
+          </FieldLabel>
+        </div>
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary">
+            {t("确认入库")}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+};
+
+export const StockIssueModal: React.FC = () => {
+  const { db, modal, closeModal, stockBalance, tech, saveChange, showToast } = useOps();
+  const { t, fmt } = useI18n();
+
+  const open = modal.type === "stock-issue";
+  const date = open ? modal.date : today;
+  const team = open ? modal.team : "";
+
+  const [outDate, setOutDate] = useState(today);
+  const [operator, setOperator] = useState(tech);
+  const [notes, setNotes] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open) {
+      setOutDate(today);
+      setOperator(tech);
+      setNotes("");
+      setError("");
+    }
+  }, [open, tech]);
+
+  if (!open) return null;
+
+  const issuedSites = new Set(
+    db.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
+  );
+  const pendingJobs = db.construction.filter(
+    (job) =>
+      job.installDate === date &&
+      (!team || job.team === team) &&
+      !issuedSites.has(job.siteId) &&
+      !job.handoff
+  );
+
+  const lineSlots = new Map<string, number>();
+  for (const job of pendingJobs) {
+    const kit = demoKits.find((k) => k.id === job.kitId);
+    if (!kit) continue;
+    for (const [sku, qty] of Object.entries(kit.amounts)) {
+      lineSlots.set(sku, (lineSlots.get(sku) || 0) + qty);
+    }
+  }
+  const pendingLines: StockMoveLine[] = Array.from(lineSlots, ([sku, qty]) => ({ sku, qty }));
+  const shortages = pendingLines.filter(({ sku, qty }) => qty > (stockBalance.get(sku) || 0));
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!validDate(outDate) || outDate > today) {
+      setError(t("请填写有效的实际出库日期。"));
+      return;
+    }
+    try {
+      saveChange((next) => {
+        const nextIssued = new Set(
+          next.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
+        );
+        const batch = next.construction.filter(
+          (job) =>
+            job.installDate === date &&
+            (!team || job.team === team) &&
+            !nextIssued.has(job.siteId) &&
+            !job.handoff
+        );
+        if (batch.length !== pendingJobs.length) {
+          throw new Error("安装计划或发料状态已变化，请重新核对后提交。");
+        }
+        next.stockMoves.unshift({
+          id: nextId(next.stockMoves, "MV-"),
+          date: outDate,
+          installDate: date,
+          createdAt: now(),
+          type: "出库",
+          team,
+          operator,
+          notes: notes.trim(),
+          lines: pendingLines,
+          siteIds: batch.map((job) => job.siteId),
+        });
+      });
+      closeModal();
+      showToast(t("已完成 {0} 户安装物料出库", fmt(pendingJobs.length)));
+    } catch (err) {
+      setError(t((err as Error).message));
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => !v && closeModal()}
+      title={t(shortages.length ? "库存不足" : "确认安装物料出库")}
+    >
+      {shortages.length > 0 ? (
+        <div className="space-y-4">
+          <Callout tone="warn">
+            {t("以下型号缺货：{0}。本批出库未保存，补货后可重试。", shortages.map((s) => s.sku).join("、"))}
+          </Callout>
+          <div className="flex justify-end">
+            <Button variant="primary" onClick={closeModal}>
+              {t("关闭")}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <p className="text-xs leading-relaxed text-slate-600">
+            {t(
+              "计划安装日期 {0} · {1} · 共 {2} 户。保存后更新库存，并记录各户和实际出库日期。",
+              date,
+              t(team || "全部安装大队"),
+              fmt(pendingJobs.length)
+            )}
+          </p>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700">
+            {pendingLines.map(({ sku, qty }) => `${sku} × ${qty}`).join(" · ")}
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <FieldLabel label={t("实际出库日期")} required>
+              <Input type="date" value={outDate} max={today} onChange={(e) => setOutDate(e.target.value)} required />
+            </FieldLabel>
+            <FieldLabel label={t("经手人")} required>
+              <Select
+                value={operator}
+                onValueChange={setOperator}
+                triggerClassName="w-full"
+                options={people.map((p) => ({ value: p, label: t(p) }))}
+              />
+            </FieldLabel>
+            <FieldLabel label={t("备注")} className="sm:col-span-2">
+              <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={400} />
+            </FieldLabel>
+          </div>
+          {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+          <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+            <Button variant="secondary" onClick={closeModal}>
+              {t("取消")}
+            </Button>
+            <Button type="submit" variant="primary">
+              {t("确认出库")}
+            </Button>
+          </div>
+        </form>
+      )}
+    </Dialog>
+  );
+};

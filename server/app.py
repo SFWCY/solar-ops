@@ -176,7 +176,7 @@ def login_photo():
 
 @app.get(PREFIX + "fonts/<filename>")
 def login_font(filename):
-    if filename not in {"type.css", "instrument-sans.woff2", "noto-sans-sc-ui.woff2", "noto-sans-thai.woff2"}:
+    if filename not in {"type.css", "instrument-sans.woff2", "noto-sans-thai.woff2"}:
         abort(404)
     return send_from_directory(ASSETS / "fonts", filename)
 

@@ -2,9 +2,17 @@
 
 面向分布式户用光伏项目的运营和现场工作台。桌面端管理站点、施工并网、库存、工单、巡检、调度及月报。独立移动版用于上门导航、现场记录和施工任务。界面支持简体中文、英语和泰语。
 
-## 本地预览
+## 前端开发与构建
 
-无需前端构建步骤。在仓库根目录运行：
+前端基于 React + TypeScript + Vite + Tailwind CSS + Radix UI + Recharts + Leaflet 构建：
+
+```sh
+npm install
+npm run dev      # 本地开发预览
+npm run build    # 类型检查并输出构建产物到 dist/
+```
+
+构建完成后，可通过以下方式预览 `dist/`：
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1 --directory dist
@@ -35,4 +43,4 @@ gunicorn --bind 127.0.0.1:8000 --chdir server app:app
 
 打开 `http://127.0.0.1:8000/solar-ops/`。使用 Nginx 部署时，将 `/solar-ops/` 和 `/solar-ops` 转发给 Gunicorn，保留原始路径，并启用 HTTPS。部署时保持 `SOLAR_ALLOW_HTTP` 未设置，由服务进程读写持久化的 `SOLAR_STATE`。
 
-站点和工单样本为虚构数据。演示时新增的业务记录保存在当前浏览器，登录版按账号区分本机数据。OpenStreetMap 底图和 Google Maps 导航需要联网。
+站点和工单样本为虚构数据。演示时新增的业务记录保存在当前浏览器，登录版按账号区分本机数据。地图底图与 Google Maps 导航需要联网。

@@ -1,0 +1,304 @@
+import React from "react";
+import { Check, ClipboardCheck, Navigation, Sun } from "lucide-react";
+import { buildStages, demoKits, surveyEvidence } from "@/data/seed";
+import { useI18n } from "@/i18n";
+import { coordinates, googleNavUrl, serviceInfo } from "@/lib/geo";
+import { useRouter } from "@/router/hash-router";
+import { useOps } from "@/store/ops-store";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
+import { Card, CardHeader, PageHeader } from "@/components/ui/Card";
+import { EmptyState } from "@/components/ui/Feedback";
+
+export const BuildJobDetailPage: React.FC = () => {
+  const { params, navigate } = useRouter();
+  const { t, fmt } = useI18n();
+  const { db, getBuild, getSite, setModal } = useOps();
+
+  const job = getBuild(params.id);
+  const site = getSite(params.id);
+
+  if (!job || !site) {
+    return (
+      <PageHeader
+        title={t("施工记录未找到")}
+        actions={
+          <Button variant="secondary" onClick={() => navigate("build")}>
+            {t("返回勘查与施工")}
+          </Button>
+        }
+      />
+    );
+  }
+
+  const kit = demoKits.find((k) => k.id === job.kitId);
+  const nav = googleNavUrl(site);
+  const issueMove = db.stockMoves.find(
+    (move) => move.type === "出库" && move.siteIds?.includes(job.siteId)
+  );
+  const svc = serviceInfo(site);
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title={t(site.name)}
+        subtitle={`${site.id} · ${t(site.region)} · ${t(job.team || "待安排安装队")}`}
+        actions={
+          <>
+            <Button variant="secondary" onClick={() => navigate("build")}>
+              {t("施工列表")}
+            </Button>
+            {nav && (
+              <a
+                href={nav}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-[13px] font-medium text-slate-700 shadow-hairline hover:bg-slate-50"
+              >
+                <Navigation className="h-3.5 w-3.5 text-emerald-600" />
+                {t("Google 导航")}
+              </a>
+            )}
+            {job.stage < 5 ? (
+              <Button
+                variant="primary"
+                onClick={() =>
+                  setModal({ type: "build-stage", siteId: job.siteId, stageIndex: job.stage + 1 })
+                }
+              >
+                <Check className="h-4 w-4" />
+                {t("进入下一阶段")}
+              </Button>
+            ) : !job.handoff ? (
+              <Button
+                variant="primary"
+                onClick={() => setModal({ type: "build-handoff", siteId: job.siteId })}
+              >
+                <ClipboardCheck className="h-4 w-4" />
+                {t("移交运维")}
+              </Button>
+            ) : (
+              <Button variant="primary" onClick={() => navigate("site", { id: site.id })}>
+                <Sun className="h-4 w-4" />
+                {t("查看运维档案")}
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.45fr_1fr]">
+        <Card>
+          <CardHeader title={t("施工与并网记录")} />
+          <div className="space-y-3 p-4">
+            {buildStages.map((stage, idx) => {
+              const record = job.entries.find((item) => item.stage === idx);
+              const active = idx === job.stage;
+              const photos = (record?.photos || []).filter((p) =>
+                /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p)
+              );
+              return (
+                <div
+                  key={stage.label}
+                  className={cn(
+                    "rounded-lg border p-3.5",
+                    active
+                      ? "border-emerald-300 border-l-4 border-l-emerald-600 bg-emerald-50/40"
+                      : "border-slate-200 bg-white"
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{t(stage.label)}</span>
+                      {active && <Badge tone={stage.color}>{t("当前阶段")}</Badge>}
+                    </div>
+                    {idx <= job.stage && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          setModal({ type: "build-stage", siteId: job.siteId, stageIndex: idx })
+                        }
+                      >
+                        {t(record ? "编辑留档" : "新增留档")}
+                      </Button>
+                    )}
+                  </div>
+
+                  {record ? (
+                    <div className="mt-2 space-y-1.5 text-[13px]">
+                      <p className="whitespace-pre-wrap text-slate-700">
+                        {t(record.notes || "暂无说明")}
+                      </p>
+                      <p className="tabular-nums text-xs text-slate-500">
+                        {record.date} · {t(record.author)}
+                        {record.updated ? ` · ${t("编辑于 {0}", record.updated)}` : ""}
+                      </p>
+                      {record.evidence.length > 0 && (
+                        <p className="text-xs text-slate-500">
+                          {t("资料：{0}", record.evidence.map((ev) => t(ev)).join("、"))}
+                        </p>
+                      )}
+                      {(photos.length > 0 || record.sample) && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {photos.map((photo, ix) => (
+                            <a key={ix} href={photo} download={`施工照片-${ix + 1}.jpg`}>
+                              <img
+                                src={photo}
+                                alt={`${t(stage.label)} ${t("照片 {0}", ix + 1)}`}
+                                className="h-16 w-20 rounded-md border border-slate-200 object-cover"
+                              />
+                            </a>
+                          ))}
+                          {record.sample && (
+                            <img
+                              src="./solar.jpg"
+                              alt={t("光伏现场示例照片")}
+                              className="h-16 w-20 rounded-md border border-slate-200 object-cover"
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 text-xs text-slate-400">
+                      {t("留档类别：{0}", stage.evidence.map((ev) => t(ev)).join("、"))}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+
+        <div className="space-y-4">
+          <Card>
+            <CardHeader
+              title={t("前期勘查")}
+              actions={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setModal({ type: "build-survey", siteId: job.siteId })}
+                >
+                  {t("编辑勘查")}
+                </Button>
+              }
+            />
+            <div className="space-y-3 p-4">
+              <dl className="grid grid-cols-2 gap-3 text-[13px]">
+                <div>
+                  <dt className="text-xs text-slate-500">{t("住户姓名")}</dt>
+                  <dd className="mt-0.5 text-slate-900">{t(site.contact)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-slate-500">{t("电表号")}</dt>
+                  <dd className="mt-0.5 font-mono text-xs text-slate-800">{job.survey.meter}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-slate-500">{t("勘查日期")}</dt>
+                  <dd className="tabular-nums mt-0.5 text-slate-800">{job.survey.date}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-slate-500">{t("所在区域")}</dt>
+                  <dd className="mt-0.5 text-slate-800">{t(site.region)}</dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-xs text-slate-500">{t("精确定位")}</dt>
+                  <dd className="mt-0.5 font-mono text-xs text-slate-700">
+                    {coordinates(site) ? `${site.lat}, ${site.lng}` : "—"}
+                  </dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-xs text-slate-500">{t("地址 / 到达说明")}</dt>
+                  <dd className="mt-0.5 text-slate-800">
+                    {[site.address, site.access].filter(Boolean).map((s) => t(s)).join(" · ") || "—"}
+                  </dd>
+                </div>
+                <div className="col-span-2">
+                  <dt className="text-xs text-slate-500">{t("勘查说明")}</dt>
+                  <dd className="mt-0.5 text-slate-700">{t(job.survey.notes) || "—"}</dd>
+                </div>
+              </dl>
+
+              <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
+                {surveyEvidence.map(([key, label]) => (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                  >
+                    <span className="text-slate-700">{t(label)}</span>
+                    <Badge tone={job.survey.docs[key] ? "emerald" : "slate"}>
+                      {t(job.survey.docs[key] ? "样例已登记" : "待补")}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11.5px] text-slate-400">
+                {t("证件仅演示资料登记状态，避免填写真实身份资料。")}
+              </p>
+            </div>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title={t("安装排期")}
+              actions={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    navigate("warehouse", job.installDate ? { date: job.installDate } : {})
+                  }
+                >
+                  {t("查看当天备货")}
+                </Button>
+              }
+            />
+            <dl className="grid grid-cols-2 gap-3 p-4 text-[13px]">
+              <div>
+                <dt className="text-xs text-slate-500">{t("安装大队")}</dt>
+                <dd className="mt-0.5 text-slate-900">{t(job.team || "待安排")}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">{t("计划安装日期")}</dt>
+                <dd className="tabular-nums mt-0.5 text-slate-900">{job.installDate || "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">{t("物料套件")}</dt>
+                <dd className="mt-0.5 text-slate-900">{t(kit?.name || "") || "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">{t("实际出库")}</dt>
+                <dd className="tabular-nums mt-0.5 text-slate-900">
+                  {issueMove?.date || t("待出库")}
+                </dd>
+              </div>
+            </dl>
+          </Card>
+
+          <Card>
+            <CardHeader title={t("7 年运维服务期")} />
+            <div className="p-4">
+              {site.service ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                  <Badge tone={svc.shade}>{t(svc.label)}</Badge>
+                  <span className="tabular-nums text-xs text-slate-500">
+                    {site.service.start} ~ {site.service.end} ·{" "}
+                    {svc.remaining && svc.remaining > 0 ? t("剩余 {0} 天", fmt(svc.remaining)) : ""}
+                  </span>
+                </div>
+              ) : (
+                <EmptyState
+                  message={t("并网审核通过后，从施工页发起运维移交。")}
+                  className="py-4"
+                />
+              )}
+            </div>
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+};
