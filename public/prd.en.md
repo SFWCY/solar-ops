@@ -60,23 +60,14 @@ Offline work uses previously loaded tasks and saves notes and photos on the devi
 
 Show warranty alerts starting 30 days before expiry. Equipment replacement preserves old and new serials, date, reason and optionally its work order. Spare part usage records quantity, unit, date, site and operator. The monthly report includes work orders logged or completed that month, with current open and overdue totals. Choose all sites or one site, then print or save PDF and export Excel details.
 
-## Accounts and phone preview
+## Accounts and multi-device sync
 
-The hosted demo uses a username and password. Sign out from the desktop header or the phone's More menu. An operator provisions demo accounts. The server checks credentials and maintains sessions; edits are stored per account in the current browser. The standalone offline file uses fictional data.
+The platform uses centralized authentication and role-based user accounts (`admin`, `dispatcher`, `field`) provisioned in the Account Management console. Every user can update their own password (revoking prior sessions), and active staff accounts feed dispatch, mobile tasks, construction logs, and warehouse handoffs directly.
 
-Select Mobile next to the desktop language picker to open the standalone phone workspace. Select Desktop at the top of the phone interface to return to the console. Language settings are in More. Work orders, maps, site details and installation tasks opened in the workspace keep the phone layout. On a phone, the same interface fills the screen. Start work, open directions and record field results in this interface. The hosted demo can continue filling a loaded page during a connection loss. Signing in or reopening the hosted page requires connectivity.
+Operational records sync across desktop and mobile via shared SQLite storage with optimistic version locking (`baseVersion`), conflict recovery, monotonic reset generations, and durable offline pending queues. Photos are compressed client-side to JPEG within 1 MB before upload—raw originals are not stored—and orphan uploads are cleaned automatically after retention. Sensitive ID/household photos enforce role-scoped access (`admin`, `dispatcher`, or uploader), `no-store` headers, and server access logging.
 
-## Acceptance and demo data
+## Initial seed data and scope
 
-| Scenario | Observable result |
-| --- | --- |
-| New survey and staged installation | Record fields, photographs and progress for one household. Stage counts follow confirmed changes. |
-| Grid approval and handoff | The original site ID shows the seven-year period, remaining days and directions. |
-| Warehouse issue | Replenishment enables a previously blocked batch. A second submission cannot deduct stock again for the same households. |
-| Repair, inspection and offline work | Follow entry through assignment and acceptance. Repeated generation and restored offline work produce a single record. |
-| Maps and files | Pin filters agree with site lists. Directions use saved coordinates. Invalid Excel rows cannot partially change records. |
-| Locale | Select 简体中文, English or ไทย. UI and requirements update, with the choice retained on reload. Existing records keep their original wording. |
-
-The public demo uses fictional site details and browser-local records. Do not enter real IDs or other sensitive data. Production requires shared backend storage, employee accounts, durable scheduling, file uploads, protected access and retention rules for identity and house images, and an audit trail. Confirm warranty thresholds, report format, contract start date and material kits during review.
+First-time workspace initialization seeds sample sites (with 7-year O&M terms), construction jobs, inventory, and sample photos for walkthrough testing. All subsequent edits persist to the server workspace; resetting the workspace clears sample data cleanly without losing version monotonicity. Confirm warranty thresholds, report formats, contract start rules, and material kits with stakeholders prior to production cutover.
 
 [Google Maps URLs](https://developers.google.com/maps/documentation/urls/get-started) · [OpenStreetMap](https://www.openstreetmap.org/copyright)

@@ -117,12 +117,12 @@ export const BuildJobDetailPage: React.FC = () => {
 
       {/* 6-Stage Milestone Progress Strip */}
       <Card className="p-4">
-        <ol className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+        <ol className="grid grid-cols-2 gap-2.5 sm:flex sm:flex-nowrap sm:items-center sm:gap-2">
           {buildStages.map((stage, idx) => {
             const complete = idx < job.stage || Boolean(job.handoff);
             const current = idx === job.stage && !job.handoff;
             return (
-              <li key={stage.label} className="flex min-w-0 flex-1 items-center gap-2 last:flex-none">
+              <li key={stage.label} className="flex min-w-0 items-center gap-2 sm:flex-1 sm:last:flex-none">
                 <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium">
                   <span
                     className={cn(

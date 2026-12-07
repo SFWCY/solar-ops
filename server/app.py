@@ -39,8 +39,10 @@ USER_PATTERN = re.compile(r"[a-z0-9_.-]{2,32}")
 PHOTO_ID_PATTERN = re.compile(r"[0-9a-f]{24}")
 HASH_ROUTE = re.compile(r"#/[a-z]+(?:\?[^#\r\n]{0,500})?")
 ROLES = {"admin", "dispatcher", "field"}
+PHOTO_SCOPES = {"field", "id_doc"}
 MAX_PHOTO_BYTES = 1_048_576  # 1 MB cap: accepts compressed JPEG only
 MAX_STATE_BYTES = 6 * 1024 * 1024
+_last_cleanup_ts = 0.0
 
 app = Flask(__name__)
 app.config.update(
@@ -65,6 +67,15 @@ DUMMY_HASH = generate_password_hash(secrets.token_hex(32))
 
 def connect():
     db = sqlite3.connect(STATE / "accounts.sqlite3", timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=10000")
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def accounts_write_connect():
+    db = sqlite3.connect(STATE / "accounts.sqlite3", timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA busy_timeout=10000")
@@ -143,15 +154,47 @@ def init_db():
             raise
 
     with closing(state_connect()) as sdb:
-        sdb.execute("""
-            CREATE TABLE IF NOT EXISTS workspace_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                version INTEGER NOT NULL DEFAULT 0,
-                payload TEXT NOT NULL,
-                updated_at INTEGER NOT NULL,
-                updated_by TEXT NOT NULL DEFAULT ''
-            );
-        """)
+        sdb.execute("BEGIN IMMEDIATE")
+        try:
+            sdb.execute("""
+                CREATE TABLE IF NOT EXISTS workspace_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    version INTEGER NOT NULL DEFAULT 0,
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    payload TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    updated_by TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            ws_cols = {
+                row["name"] for row in sdb.execute("PRAGMA table_info(workspace_state)").fetchall()
+            }
+            if "generation" not in ws_cols:
+                sdb.execute(
+                    "ALTER TABLE workspace_state ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
+                )
+            sdb.execute("""
+                CREATE TABLE IF NOT EXISTS photos (
+                    photo_id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL DEFAULT 'field',
+                    uploaded_by TEXT NOT NULL DEFAULT '',
+                    bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            sdb.execute("""
+                CREATE TABLE IF NOT EXISTS photo_access_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    photo_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    accessed_at INTEGER NOT NULL
+                )
+            """)
+            sdb.execute("COMMIT")
+        except Exception:
+            if sdb.in_transaction:
+                sdb.execute("ROLLBACK")
+            raise
 
 
 init_db()
@@ -352,20 +395,56 @@ def logout():
 # ---- Multi-device State Sync API ----
 
 
+def cleanup_orphan_photos(sdb, payload_text, grace_seconds=86400):
+    referenced = set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", payload_text or ""))
+    cutoff = int(time.time()) - max(0, int(grace_seconds))
+    rows = sdb.execute(
+        "SELECT photo_id FROM photos WHERE created_at <= ?", (cutoff,)
+    ).fetchall()
+    orphans = [row["photo_id"] for row in rows if row["photo_id"] not in referenced]
+    if not orphans:
+        return 0
+    for pid in orphans:
+        try:
+            (UPLOAD_DIR / f"{pid}.jpg").unlink()
+        except FileNotFoundError:
+            pass
+    sdb.execute("BEGIN IMMEDIATE")
+    try:
+        for pid in orphans:
+            sdb.execute("DELETE FROM photos WHERE photo_id=?", (pid,))
+        sdb.execute("COMMIT")
+    except Exception:
+        if sdb.in_transaction:
+            sdb.execute("ROLLBACK")
+        raise
+    return len(orphans)
+
+
 @app.get(PREFIX + "api/state")
 def get_state():
     _user, err = require_api_user()
     if err:
         return err
     row = state_db_conn().execute(
-        "SELECT version, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
+        "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
     ).fetchone()
-    if not row:
-        return jsonify({"initialized": False, "version": 0, "updatedAt": 0, "updatedBy": "", "db": None})
+    if not row or not row["payload"]:
+        return jsonify(
+            {
+                "initialized": False,
+                "version": row["version"] if row else 0,
+                "generation": row["generation"] if row else 1,
+                "updatedAt": row["updated_at"] if row else 0,
+                "updatedBy": row["updated_by"] if row else "",
+                "db": None,
+            }
+        )
     return jsonify(
         {
             "initialized": True,
             "version": row["version"],
+            "generation": row["generation"],
             "updatedAt": row["updated_at"],
             "updatedBy": row["updated_by"],
             "db": json.loads(row["payload"]),
@@ -379,14 +458,23 @@ def get_state_version():
     if err:
         return err
     row = state_db_conn().execute(
-        "SELECT version, updated_at, updated_by FROM workspace_state WHERE id=1"
+        "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
     ).fetchone()
-    if not row:
-        return jsonify({"initialized": False, "version": 0, "updatedAt": 0, "updatedBy": ""})
+    if not row or not row["payload"]:
+        return jsonify(
+            {
+                "initialized": False,
+                "version": row["version"] if row else 0,
+                "generation": row["generation"] if row else 1,
+                "updatedAt": row["updated_at"] if row else 0,
+                "updatedBy": row["updated_by"] if row else "",
+            }
+        )
     return jsonify(
         {
             "initialized": True,
             "version": row["version"],
+            "generation": row["generation"],
             "updatedAt": row["updated_at"],
             "updatedBy": row["updated_by"],
         }
@@ -395,6 +483,7 @@ def get_state_version():
 
 @app.put(PREFIX + "api/state")
 def put_state():
+    global _last_cleanup_ts
     user, err = require_api_user()
     if err:
         return err
@@ -424,63 +513,97 @@ def put_state():
     sdb.execute("BEGIN IMMEDIATE")
     try:
         row = sdb.execute(
-            "SELECT version, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
+            "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
         ).fetchone()
         if row is None:
             if base_version != 0:
                 sdb.execute("ROLLBACK")
-                return jsonify({"error": "uninitialized", "version": 0}), 409
+                return jsonify({"error": "uninitialized", "version": 0, "generation": 1}), 409
             new_version = 1
+            generation = 1
             sdb.execute(
-                "INSERT INTO workspace_state (id, version, payload, updated_at, updated_by) VALUES (1, ?, ?, ?, ?)",
-                (new_version, payload_text, now_ts, user["username"]),
+                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, ?, ?, ?)",
+                (new_version, generation, payload_text, now_ts, user["username"]),
             )
             sdb.execute("COMMIT")
-            return jsonify({"version": new_version, "updatedAt": now_ts, "updatedBy": user["username"]})
-
-        if row["version"] != base_version:
+        elif row["version"] != base_version:
             sdb.execute("ROLLBACK")
             return (
                 jsonify(
                     {
                         "error": "conflict",
                         "version": row["version"],
+                        "generation": row["generation"],
+                        "initialized": bool(row["payload"]),
                         "updatedAt": row["updated_at"],
                         "updatedBy": row["updated_by"],
-                        "db": json.loads(row["payload"]),
+                        "db": json.loads(row["payload"]) if row["payload"] else None,
                     }
                 ),
                 409,
             )
-
-        new_version = base_version + 1
-        sdb.execute(
-            "UPDATE workspace_state SET version=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
-            (new_version, payload_text, now_ts, user["username"]),
-        )
-        sdb.execute("COMMIT")
-        return jsonify({"version": new_version, "updatedAt": now_ts, "updatedBy": user["username"]})
+        else:
+            new_version = base_version + 1
+            generation = row["generation"]
+            sdb.execute(
+                "UPDATE workspace_state SET version=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
+                (new_version, payload_text, now_ts, user["username"]),
+            )
+            sdb.execute("COMMIT")
     except Exception:
-        sdb.execute("ROLLBACK")
+        if sdb.in_transaction:
+            sdb.execute("ROLLBACK")
         raise
+
+    if now_ts - _last_cleanup_ts >= 300:
+        _last_cleanup_ts = now_ts
+        try:
+            cleanup_orphan_photos(sdb, payload_text, grace_seconds=86400)
+        except Exception:
+            pass
+
+    return jsonify(
+        {
+            "version": new_version,
+            "generation": generation,
+            "updatedAt": now_ts,
+            "updatedBy": user["username"],
+        }
+    )
 
 
 @app.post(PREFIX + "api/state/reset")
 def reset_state():
-    _user, err = require_api_admin()
+    user, err = require_api_admin()
     if err:
         return err
     if not verify_api_csrf():
         return jsonify({"error": "csrf_failed"}), 403
+    now_ts = int(time.time())
     sdb = state_db_conn()
     sdb.execute("BEGIN IMMEDIATE")
     try:
-        sdb.execute("DELETE FROM workspace_state WHERE id=1")
+        row = sdb.execute("SELECT version, generation FROM workspace_state WHERE id=1").fetchone()
+        if row is None:
+            new_version = 1
+            new_generation = 2
+            sdb.execute(
+                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, '', ?, ?)",
+                (new_version, new_generation, now_ts, user["username"]),
+            )
+        else:
+            new_version = row["version"] + 1
+            new_generation = row["generation"] + 1
+            sdb.execute(
+                "UPDATE workspace_state SET version=?, generation=?, payload='', updated_at=?, updated_by=? WHERE id=1",
+                (new_version, new_generation, now_ts, user["username"]),
+            )
         sdb.execute("COMMIT")
     except Exception:
-        sdb.execute("ROLLBACK")
+        if sdb.in_transaction:
+            sdb.execute("ROLLBACK")
         raise
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "version": new_version, "generation": new_generation})
 
 
 # ---- Compressed-Only Photo Storage API ----
@@ -488,11 +611,15 @@ def reset_state():
 
 @app.post(PREFIX + "api/photos")
 def upload_photo():
-    _user, err = require_api_user()
+    user, err = require_api_user()
     if err:
         return err
     if not verify_api_csrf():
         return jsonify({"error": "csrf_failed"}), 403
+
+    scope = request.args.get("scope", "field").strip()
+    if scope not in PHOTO_SCOPES:
+        scope = "field"
 
     if "file" in request.files:
         raw = request.files["file"].read(MAX_PHOTO_BYTES + 1)
@@ -520,19 +647,73 @@ def upload_photo():
     with open(tmp_path, "wb") as handle:
         handle.write(raw)
     os.replace(tmp_path, target)
-    return jsonify({"url": f"./api/photos/{photo_id}.jpg", "bytes": len(raw)}), 201
+
+    now_ts = int(time.time())
+    sdb = state_db_conn()
+    sdb.execute("BEGIN IMMEDIATE")
+    try:
+        sdb.execute(
+            "INSERT INTO photos (photo_id, scope, uploaded_by, bytes, created_at) VALUES (?, ?, ?, ?, ?)",
+            (photo_id, scope, user["username"], len(raw), now_ts),
+        )
+        sdb.execute("COMMIT")
+    except Exception:
+        if sdb.in_transaction:
+            sdb.execute("ROLLBACK")
+        raise
+
+    return jsonify({"url": f"./api/photos/{photo_id}.jpg", "bytes": len(raw), "scope": scope}), 201
 
 
 @app.get(PREFIX + "api/photos/<photo_id>.jpg")
 def serve_photo(photo_id):
-    _user, err = require_api_user()
+    user, err = require_api_user()
     if err:
         return err
     if not PHOTO_ID_PATTERN.fullmatch(photo_id):
         abort(404)
+
+    sdb = state_db_conn()
+    meta = sdb.execute(
+        "SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)
+    ).fetchone()
+    scope = meta["scope"] if meta else "field"
+    if scope == "id_doc":
+        if user["role"] not in {"admin", "dispatcher"} and meta["uploaded_by"] != user["username"]:
+            return jsonify({"error": "forbidden_doc", "message": "无权查看证件附件。"}), 403
+        sdb.execute("BEGIN IMMEDIATE")
+        try:
+            sdb.execute(
+                "INSERT INTO photo_access_log (photo_id, username, accessed_at) VALUES (?, ?, ?)",
+                (photo_id, user["username"], int(time.time())),
+            )
+            sdb.execute("COMMIT")
+        except Exception:
+            if sdb.in_transaction:
+                sdb.execute("ROLLBACK")
+            raise
+
     resp = send_from_directory(UPLOAD_DIR, f"{photo_id}.jpg", mimetype="image/jpeg", conditional=True)
-    resp.headers["Cache-Control"] = "private, max-age=86400"
+    resp.headers["Cache-Control"] = "no-store, private" if scope == "id_doc" else "private, max-age=86400"
     return resp
+
+
+@app.post(PREFIX + "api/photos/cleanup")
+def trigger_photo_cleanup():
+    _admin, err = require_api_admin()
+    if err:
+        return err
+    if not verify_api_csrf():
+        return jsonify({"error": "csrf_failed"}), 403
+    body = request.get_json(silent=True) or {}
+    grace_seconds = body.get("graceSeconds", 86400)
+    if not isinstance(grace_seconds, int) or grace_seconds < 0:
+        return jsonify({"error": "invalid_grace_seconds"}), 400
+    sdb = state_db_conn()
+    row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
+    payload_text = row["payload"] if row else ""
+    removed = cleanup_orphan_photos(sdb, payload_text, grace_seconds=grace_seconds)
+    return jsonify({"removed": removed})
 
 
 # ---- Platform Account Management API ----
@@ -577,9 +758,32 @@ def change_my_password():
     return jsonify({"ok": True})
 
 
+@app.get(PREFIX + "api/staff")
+def list_staff():
+    _user, err = require_api_user()
+    if err:
+        return err
+    rows = db_conn().execute(
+        "SELECT username, display_name, role, team FROM users WHERE active=1 ORDER BY created_at ASC, username ASC"
+    ).fetchall()
+    return jsonify(
+        {
+            "staff": [
+                {
+                    "username": row["username"],
+                    "displayName": row["display_name"] or row["username"],
+                    "role": row["role"] if row["role"] in ROLES else "field",
+                    "team": row["team"] or "",
+                }
+                for row in rows
+            ]
+        }
+    )
+
+
 @app.get(PREFIX + "api/users")
 def list_users():
-    _user, err = require_api_user()
+    _admin, err = require_api_admin()
     if err:
         return err
     rows = db_conn().execute(
@@ -609,81 +813,108 @@ def create_user():
     if role not in ROLES:
         return jsonify({"error": "invalid_role", "message": "无效角色类型。"}), 400
 
-    db = db_conn()
-    if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
-        return jsonify({"error": "duplicate_user", "message": "该账号已存在。"}), 409
-
     now_ts = int(time.time())
-    with db:
-        db.execute(
-            "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-            (username, generate_password_hash(password), display_name, role, team, now_ts),
-        )
-    row = db.execute(
-        "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
-        (username,),
-    ).fetchone()
-    return jsonify({"user": _user_dict(row)}), 201
+    with closing(accounts_write_connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+                db.execute("ROLLBACK")
+                return jsonify({"error": "duplicate_user", "message": "该账号已存在。"}), 409
+            db.execute(
+                "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (username, generate_password_hash(password), display_name, role, team, now_ts),
+            )
+            row = db.execute(
+                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+                (username,),
+            ).fetchone()
+            db.execute("COMMIT")
+            return jsonify({"user": _user_dict(row)}), 201
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
 
 @app.patch(PREFIX + "api/users/<username>")
 def update_user(username):
-    _admin, err = require_api_admin()
+    admin, err = require_api_admin()
     if err:
         return err
     if not verify_api_csrf():
         return jsonify({"error": "csrf_failed"}), 403
     target_name = username.strip().lower()
-    db = db_conn()
-    existing = db.execute(
-        "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
-        (target_name,),
-    ).fetchone()
-    if not existing:
-        return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
-
     body = request.get_json(silent=True) or {}
-    display_name = (
-        str(body["displayName"]).strip()[:40] if "displayName" in body else existing["display_name"]
-    ) or target_name
-    role = str(body["role"]).strip() if "role" in body else existing["role"]
-    team = str(body["team"]).strip()[:40] if "team" in body else existing["team"]
-    active = bool(body["active"]) if "active" in body else bool(existing["active"])
-    new_pw = body.get("password")
 
-    if role not in ROLES:
-        return jsonify({"error": "invalid_role", "message": "无效角色类型。"}), 400
-    if new_pw is not None and new_pw != "" and not 8 <= len(str(new_pw)) <= 256:
-        return jsonify({"error": "invalid_password", "message": "新密码长度需为 8 至 256 位。"}), 400
+    with closing(accounts_write_connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = db.execute(
+                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+                (target_name,),
+            ).fetchone()
+            if not existing:
+                db.execute("ROLLBACK")
+                return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
 
-    # Ensure at least one active admin remains
-    if existing["role"] == "admin" and existing["active"] == 1 and (role != "admin" or not active):
-        other_admins = db.execute(
-            "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
-            (target_name,),
-        ).fetchone()[0]
-        if other_admins == 0:
-            return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
+            display_name = (
+                str(body["displayName"]).strip()[:40] if "displayName" in body else existing["display_name"]
+            ) or target_name
+            role = str(body["role"]).strip() if "role" in body else existing["role"]
+            team = str(body["team"]).strip()[:40] if "team" in body else existing["team"]
+            active = bool(body["active"]) if "active" in body else bool(existing["active"])
+            new_pw = body.get("password")
 
-    with db:
-        db.execute(
-            "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
-            (display_name, role, team, 1 if active else 0, target_name),
-        )
-        if new_pw:
+            if role not in ROLES:
+                db.execute("ROLLBACK")
+                return jsonify({"error": "invalid_role", "message": "无效角色类型。"}), 400
+            if new_pw is not None and new_pw != "" and not 8 <= len(str(new_pw)) <= 256:
+                db.execute("ROLLBACK")
+                return jsonify({"error": "invalid_password", "message": "新密码长度需为 8 至 256 位。"}), 400
+            if target_name == admin["username"] and (not active or role != "admin"):
+                db.execute("ROLLBACK")
+                return (
+                    jsonify(
+                        {
+                            "error": "cannot_disable_self",
+                            "message": "不能停用或降级当前登录的管理员账号。",
+                        }
+                    ),
+                    400,
+                )
+
+            if existing["role"] == "admin" and existing["active"] == 1 and (role != "admin" or not active):
+                other_admins = db.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
+                    (target_name,),
+                ).fetchone()[0]
+                if other_admins == 0:
+                    db.execute("ROLLBACK")
+                    return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
+
             db.execute(
-                "UPDATE users SET password_hash=? WHERE username=?",
-                (generate_password_hash(str(new_pw)), target_name),
+                "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
+                (display_name, role, team, 1 if active else 0, target_name),
             )
-            db.execute("DELETE FROM logins WHERE username=?", (target_name,))
-        elif not active:
-            db.execute("DELETE FROM logins WHERE username=?", (target_name,))
+            if new_pw:
+                db.execute(
+                    "UPDATE users SET password_hash=? WHERE username=?",
+                    (generate_password_hash(str(new_pw)), target_name),
+                )
+                db.execute("DELETE FROM logins WHERE username=?", (target_name,))
+            elif not active:
+                db.execute("DELETE FROM logins WHERE username=?", (target_name,))
 
-    updated = db.execute(
-        "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
-        (target_name,),
-    ).fetchone()
-    return jsonify({"user": _user_dict(updated)})
+            updated = db.execute(
+                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+                (target_name,),
+            ).fetchone()
+            db.execute("COMMIT")
+            return jsonify({"user": _user_dict(updated)})
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
 
 @app.delete(PREFIX + "api/users/<username>")
@@ -697,25 +928,33 @@ def delete_user(username):
     if target_name == admin["username"]:
         return jsonify({"error": "cannot_delete_self", "message": "不能删除当前登录的管理员账号。"}), 400
 
-    db = db_conn()
-    existing = db.execute(
-        "SELECT role, active FROM users WHERE username=?", (target_name,)
-    ).fetchone()
-    if not existing:
-        return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
+    with closing(accounts_write_connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            existing = db.execute(
+                "SELECT role, active FROM users WHERE username=?", (target_name,)
+            ).fetchone()
+            if not existing:
+                db.execute("ROLLBACK")
+                return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
 
-    if existing["role"] == "admin" and existing["active"] == 1:
-        other_admins = db.execute(
-            "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
-            (target_name,),
-        ).fetchone()[0]
-        if other_admins == 0:
-            return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
+            if existing["role"] == "admin" and existing["active"] == 1:
+                other_admins = db.execute(
+                    "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
+                    (target_name,),
+                ).fetchone()[0]
+                if other_admins == 0:
+                    db.execute("ROLLBACK")
+                    return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
 
-    with db:
-        db.execute("DELETE FROM logins WHERE username=?", (target_name,))
-        db.execute("DELETE FROM users WHERE username=?", (target_name,))
-    return jsonify({"ok": True})
+            db.execute("DELETE FROM logins WHERE username=?", (target_name,))
+            db.execute("DELETE FROM users WHERE username=?", (target_name,))
+            db.execute("COMMIT")
+            return jsonify({"ok": True})
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
 
 @app.get(PREFIX + "login-photo.jpg")

@@ -8,7 +8,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { people, statusLabels, ticketTypes, today } from "@/data/seed";
+import { statusLabels, ticketTypes, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { isOpenTicket, isOverdueTicket } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
@@ -27,6 +27,7 @@ export const TicketsPage: React.FC = () => {
   const { t, fmt } = useI18n();
   const {
     db,
+    assignablePeople,
     getSite,
     setModal,
     bulkSelection,
@@ -166,7 +167,7 @@ export const TicketsPage: React.FC = () => {
             ariaLabel={t("筛选执行人")}
             options={[
               { value: "", label: t("全部执行人") },
-              ...people.map((p) => ({ value: p, label: t(p) })),
+              ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
             ]}
           />
 

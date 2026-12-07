@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import {
   defaultChecks,
-  people,
   ticketTypes,
   today,
 } from "@/data/seed";
@@ -211,7 +210,7 @@ export const TicketDrawer: React.FC = () => {
 };
 
 export const TicketFormModal: React.FC = () => {
-  const { db, modal, closeModal, getTicket, getSite, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getTicket, getSite, saveChange, showToast, assignablePeople } = useOps();
   const { t, fmt } = useI18n();
   const { navigate } = useRouter();
 
@@ -381,7 +380,7 @@ export const TicketFormModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("先登记，稍后派工") },
-                ...people.map((p) => ({ value: p, label: t(p) })),
+                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
               ]}
             />
           </FieldLabel>
@@ -427,7 +426,7 @@ export const TicketFormModal: React.FC = () => {
 };
 
 export const AssignModal: React.FC = () => {
-  const { modal, closeModal, getTicket, saveChange, clearBulkSelection, showToast } = useOps();
+  const { modal, closeModal, getTicket, saveChange, clearBulkSelection, showToast, assignablePeople } = useOps();
   const { t } = useI18n();
 
   const open = modal.type === "assign";
@@ -442,11 +441,11 @@ export const AssignModal: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
-    setOwner(single?.owner || people[1]);
+    setOwner(single?.owner || assignablePeople[0] || "");
     setDue(single?.due || today);
     setNotes("");
     setError("");
-  }, [open, single]);
+  }, [open, single, assignablePeople]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -490,7 +489,7 @@ export const AssignModal: React.FC = () => {
               value={owner}
               onValueChange={setOwner}
               triggerClassName="w-full"
-              options={people.map((p) => ({ value: p, label: t(p) }))}
+              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
             />
           </FieldLabel>
           <FieldLabel label={t("计划日期")} required>
@@ -537,12 +536,12 @@ export const FieldWorkModal: React.FC = () => {
   const [alertFollowup, setAlertFollowup] = useState(false);
   const [legacyDraftHint, setLegacyDraftHint] = useState(false);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
   const sessionRef = useRef(0);
 
   useEffect(() => {
     sessionRef.current += 1;
-    setBusy(false);
+    setUploadingCount(0);
     if (!open || !ticket) return;
     const draft = getDraft(ticket.id);
     const isLegacyDraft = Boolean(draft && draft.version !== 2 && ticket.checks.length > 0);
@@ -563,14 +562,14 @@ export const FieldWorkModal: React.FC = () => {
   const onFilesChange = async (files: FileList | null) => {
     if (!files || !files.length) return;
     if (photos.length + files.length > 6) {
-      setError(t("每份记录最多保存 3 张照片。").replace("3", "6"));
+      setError(t("每份记录最多保存 6 张照片。"));
       return;
     }
     const reqSession = sessionRef.current;
-    setBusy(true);
+    setUploadingCount((c) => c + 1);
     setError("");
     try {
-      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      const uploaded = await Promise.all([...files].map((f) => uploadCompressedPhoto(f, "field")));
       if (sessionRef.current !== reqSession) return;
       setPhotos((prev) => [...prev, ...uploaded].slice(0, 6));
     } catch (err) {
@@ -579,12 +578,13 @@ export const FieldWorkModal: React.FC = () => {
       }
     } finally {
       if (sessionRef.current === reqSession) {
-        setBusy(false);
+        setUploadingCount((c) => Math.max(0, c - 1));
       }
     }
   };
 
   const handleSaveDraft = () => {
+    if (uploadingCount > 0) return;
     try {
       writeDraft(ticket.id, { version: 2, notes, photos, alert: alertFollowup, results });
       setLegacyDraftHint(false);
@@ -596,6 +596,7 @@ export const FieldWorkModal: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploadingCount > 0) return;
     setError("");
     if (
       ticket.checks.length > 0 &&
@@ -736,17 +737,20 @@ export const FieldWorkModal: React.FC = () => {
           </label>
         )}
 
+        {uploadingCount > 0 && (
+          <p className="text-xs font-medium text-emerald-700">{t("正在压缩并上传照片，请稍候...")}</p>
+        )}
         {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
-          <Button variant="secondary" size="sm" onClick={handleSaveDraft} disabled={busy}>
+          <Button variant="secondary" size="sm" onClick={handleSaveDraft} disabled={uploadingCount > 0}>
             {t("保存本机草稿")}
           </Button>
           <div className="flex gap-2">
             <Button variant="secondary" onClick={closeModal}>
               {t("取消")}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
+            <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
               {t("提交记录")}
             </Button>
           </div>

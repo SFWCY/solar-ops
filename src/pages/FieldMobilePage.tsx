@@ -14,7 +14,7 @@ import {
   UserRound,
   Warehouse,
 } from "lucide-react";
-import { people, today } from "@/data/seed";
+import { today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOpenTicket, isOverdueTicket } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
@@ -31,11 +31,13 @@ import { SegmentedTabs } from "@/components/ui/Tabs";
 export const FieldMobilePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt, visitDate } = useI18n();
-  const { db, tech, setTech, online, getSite, setModal, transitionTicket } = useOps();
+  const { db, tech, setTech, currentUser, assignablePeople, online, getSite, setModal, transitionTicket } = useOps();
+  const isFieldOnly = currentUser?.role === "field";
+  const activePerson = isFieldOnly ? currentUser.displayName : tech;
 
   const tab = params.tab || "";
 
-  const mine = db.tickets.filter((tk) => tk.owner === tech);
+  const mine = db.tickets.filter((tk) => tk.owner === activePerson);
   const open = mine.filter(isOpenTicket);
   const due = open.filter((tk) => tk.due === today);
   const late = open.filter(isOverdueTicket);
@@ -202,14 +204,21 @@ export const FieldMobilePage: React.FC = () => {
           </h1>
         </div>
 
-        <Select
-          value={tech}
-          onValueChange={setTech}
-          ariaLabel={t("切换现场人员")}
-          prefixIcon={<UserRound className="h-3.5 w-3.5 text-slate-500" />}
-          triggerClassName="h-9 min-w-[100px]"
-          options={people.map((p) => ({ value: p, label: t(p) }))}
-        />
+        {isFieldOnly ? (
+          <div className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 shadow-hairline">
+            <UserRound className="h-3.5 w-3.5 text-emerald-600" />
+            <span>{currentUser?.displayName}</span>
+          </div>
+        ) : (
+          <Select
+            value={tech}
+            onValueChange={setTech}
+            ariaLabel={t("切换现场人员")}
+            prefixIcon={<UserRound className="h-3.5 w-3.5 text-slate-500" />}
+            triggerClassName="h-9 min-w-[100px]"
+            options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+          />
+        )}
       </div>
 
       {!online && (

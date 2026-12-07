@@ -6,7 +6,6 @@ import {
   demoKits,
   makeService,
   now,
-  people,
   surveyEvidence,
   today,
   validDate,
@@ -82,7 +81,8 @@ export const SurveyModal: React.FC = () => {
     setUploadingCount((c) => c + 1);
     setError("");
     try {
-      const uploadedUrl = await uploadCompressedPhoto(file);
+      const scope = key === "idCopy" || key === "householdCopy" ? "id_doc" : "field";
+      const uploadedUrl = await uploadCompressedPhoto(file, scope);
       if (sessionRef.current !== reqSession) return;
       setDocPhotos((prev) => ({ ...prev, [key]: uploadedUrl }));
       setDocs((prev) => ({ ...prev, [key]: true }));
@@ -221,20 +221,17 @@ export const SurveyModal: React.FC = () => {
       title={t(job ? "编辑勘查和安装排期" : "新增住户勘查")}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
-        <p className="text-xs text-slate-500">
-          {t("请使用虚构住户资料。身份证、户口本及房屋影像用样例登记状态体验。")}
-        </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <FieldLabel label={t("站点名称")} required>
             <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
           </FieldLabel>
-          <FieldLabel label={t("住户姓名（演示）")} required>
+          <FieldLabel label={t("住户姓名")} required>
             <Input value={contact} onChange={(e) => setContact(e.target.value)} maxLength={45} required />
           </FieldLabel>
           <FieldLabel label={t("区域 / 府")} required>
             <Input value={region} onChange={(e) => setRegion(e.target.value)} maxLength={40} required />
           </FieldLabel>
-          <FieldLabel label={t("电表号（演示）")} required>
+          <FieldLabel label={t("电表号")} required>
             <Input value={meter} onChange={(e) => setMeter(e.target.value)} maxLength={45} required />
           </FieldLabel>
           <FieldLabel label={t("勘查日期")} required>
@@ -303,7 +300,7 @@ export const SurveyModal: React.FC = () => {
         </div>
 
         <fieldset className="rounded-lg border border-slate-200 p-3">
-          <legend className="px-1 text-xs font-medium text-slate-700">{t("样例资料")}</legend>
+          <legend className="px-1 text-xs font-medium text-slate-700">{t("前期勘查资料")}</legend>
           <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
             {surveyEvidence.map(([key, label]) => {
               const photo = docPhotos[key];
@@ -382,7 +379,7 @@ export const SurveyModal: React.FC = () => {
 };
 
 export const StageModal: React.FC = () => {
-  const { modal, closeModal, getBuild, tech, saveChange, showToast } = useOps();
+  const { modal, closeModal, getBuild, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
 
   const open = modal.type === "build-stage";
@@ -408,14 +405,14 @@ export const StageModal: React.FC = () => {
     setUploadingCount(0);
     if (!open || !job || !stage) return;
     setDate(current?.date || today);
-    setAuthor(current?.author || tech);
+    setAuthor(current?.author || currentUser?.displayName || tech);
     setNotes(current?.notes || "");
     setEvidence(current?.evidence || []);
     setEvidencePhotos(current?.evidencePhotos ? structuredClone(current.evidencePhotos) : {});
     setPhotos(current?.photos || []);
     setSample(Boolean(current?.sample));
     setError("");
-  }, [open, job, stage, current, tech]);
+  }, [open, job, stage, current, currentUser, tech]);
 
   if (!open || !job || !stage) return null;
 
@@ -432,7 +429,7 @@ export const StageModal: React.FC = () => {
     setUploadingCount((c) => c + 1);
     setError("");
     try {
-      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      const uploaded = await Promise.all([...files].map((f) => uploadCompressedPhoto(f, "field")));
       if (sessionRef.current !== reqSession) return;
       setEvidencePhotos((prev) => ({
         ...prev,
@@ -460,7 +457,7 @@ export const StageModal: React.FC = () => {
     setUploadingCount((c) => c + 1);
     setError("");
     try {
-      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      const uploaded = await Promise.all([...files].map((f) => uploadCompressedPhoto(f, "field")));
       if (sessionRef.current !== reqSession) return;
       setPhotos((prev) => [...prev, ...uploaded]);
     } catch (err) {
@@ -535,7 +532,7 @@ export const StageModal: React.FC = () => {
               value={author}
               onValueChange={setAuthor}
               triggerClassName="w-full"
-              options={[...people, ...buildTeams].map((p) => ({ value: p, label: t(p) }))}
+              options={[...assignablePeople, ...buildTeams].map((p) => ({ value: p, label: t(p) }))}
             />
           </FieldLabel>
           <FieldLabel label={t("施工说明")} required className="sm:col-span-2">
@@ -651,11 +648,6 @@ export const StageModal: React.FC = () => {
           </div>
         )}
 
-        <label className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
-          <Checkbox checked={sample} onCheckedChange={setSample} />
-          <span>{t("附上光伏现场示例照片")}</span>
-        </label>
-
         {uploadingCount > 0 && (
           <p className="text-xs font-medium text-emerald-700">{t("正在压缩并上传照片，请稍候...")}</p>
         )}
@@ -674,7 +666,7 @@ export const StageModal: React.FC = () => {
 };
 
 export const HandoffModal: React.FC = () => {
-  const { modal, closeModal, getBuild, saveChange, showToast } = useOps();
+  const { modal, closeModal, getBuild, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -682,17 +674,17 @@ export const HandoffModal: React.FC = () => {
   const job = open ? getBuild(modal.siteId) : undefined;
   const approved = job?.entries.find((e) => e.stage === 5)?.date || "";
 
-  const [owner, setOwner] = useState<string>(people[1]);
+  const [owner, setOwner] = useState<string>("");
   const [date, setDate] = useState(today);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (open) {
-      setOwner(people[1]);
+      setOwner(assignablePeople[0] || "");
       setDate(today);
       setError("");
     }
-  }, [open]);
+  }, [open, assignablePeople]);
 
   if (!open || !job || job.stage !== 5 || job.handoff) return null;
 
@@ -734,7 +726,7 @@ export const HandoffModal: React.FC = () => {
               value={owner}
               onValueChange={setOwner}
               triggerClassName="w-full"
-              options={people.map((p) => ({ value: p, label: t(p) }))}
+              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
             />
           </FieldLabel>
           <FieldLabel label={t("服务开始日期")} required>
@@ -936,7 +928,7 @@ export const SkuModal: React.FC = () => {
 };
 
 export const StockReceiveModal: React.FC = () => {
-  const { db, modal, closeModal, tech, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -944,7 +936,7 @@ export const StockReceiveModal: React.FC = () => {
   const [sku, setSku] = useState("");
   const [qty, setQty] = useState("");
   const [date, setDate] = useState(today);
-  const [operator, setOperator] = useState(tech);
+  const [operator, setOperator] = useState(currentUser?.displayName || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
 
@@ -953,10 +945,10 @@ export const StockReceiveModal: React.FC = () => {
     setSku(modal.skuId || db.skus[0]?.id || "");
     setQty("");
     setDate(today);
-    setOperator(tech);
+    setOperator(currentUser?.displayName || tech);
     setNotes("");
     setError("");
-  }, [open, modal, db.skus, tech]);
+  }, [open, modal, db.skus, currentUser, tech]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1023,7 +1015,7 @@ export const StockReceiveModal: React.FC = () => {
               value={operator}
               onValueChange={setOperator}
               triggerClassName="w-full"
-              options={people.map((p) => ({ value: p, label: t(p) }))}
+              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
             />
           </FieldLabel>
           <FieldLabel label={t("批次或备注")} className="sm:col-span-2">
@@ -1045,7 +1037,7 @@ export const StockReceiveModal: React.FC = () => {
 };
 
 export const StockIssueModal: React.FC = () => {
-  const { db, modal, closeModal, stockBalance, tech, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, stockBalance, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
   const { t, fmt } = useI18n();
 
   const open = modal.type === "stock-issue";
@@ -1053,7 +1045,7 @@ export const StockIssueModal: React.FC = () => {
   const team = open ? modal.team : "";
 
   const [outDate, setOutDate] = useState(today);
-  const [operator, setOperator] = useState(tech);
+  const [operator, setOperator] = useState(currentUser?.displayName || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
   const initialBatchRef = useRef<{ siteId: string; kitId: string }[]>([]);
@@ -1072,7 +1064,7 @@ export const StockIssueModal: React.FC = () => {
   useEffect(() => {
     if (open) {
       setOutDate(today);
-      setOperator(tech);
+      setOperator(currentUser?.displayName || tech);
       setNotes("");
       setError("");
       const curIssued = new Set(
@@ -1223,7 +1215,7 @@ export const StockIssueModal: React.FC = () => {
                 value={operator}
                 onValueChange={setOperator}
                 triggerClassName="w-full"
-                options={people.map((p) => ({ value: p, label: t(p) }))}
+                options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
               />
             </FieldLabel>
             <FieldLabel label={t("备注")} className="sm:col-span-2">

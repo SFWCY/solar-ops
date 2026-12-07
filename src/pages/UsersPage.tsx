@@ -27,7 +27,7 @@ const roleTones: Record<PlatformUser["role"], BadgeTone> = {
 
 export const UsersPage: React.FC = () => {
   const { lang, t, fmt } = useI18n();
-  const { currentUser, setModal, showToast } = useOps();
+  const { currentUser, reloadStaff, setModal, showToast } = useOps();
 
   const isAdmin = currentUser?.role === "admin";
   const [users, setUsers] = useState<PlatformUser[]>([]);
@@ -59,6 +59,11 @@ export const UsersPage: React.FC = () => {
   const [deleteError, setDeleteError] = useState("");
 
   const loadUsers = useCallback(async () => {
+    if (!isAdmin) {
+      setUsers(currentUser ? [currentUser] : []);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const res = await apiFetch("api/users");
@@ -69,7 +74,7 @@ export const UsersPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentUser, isAdmin]);
 
   useEffect(() => {
     void loadUsers();
@@ -127,7 +132,7 @@ export const UsersPage: React.FC = () => {
       setNewTeam("");
       setNewPassword("");
       showToast("平台账号已创建");
-      await loadUsers();
+      await Promise.all([loadUsers(), reloadStaff()]);
     } finally {
       setSubmitting(false);
     }
@@ -171,7 +176,7 @@ export const UsersPage: React.FC = () => {
       }
       setEditing(null);
       showToast("账号信息已更新");
-      await loadUsers();
+      await Promise.all([loadUsers(), reloadStaff()]);
     } finally {
       setSubmitting(false);
     }
@@ -189,7 +194,7 @@ export const UsersPage: React.FC = () => {
       return;
     }
     showToast(u.active ? "账号已停用" : "账号已启用");
-    await loadUsers();
+    await Promise.all([loadUsers(), reloadStaff()]);
   };
 
   const handleDelete = async () => {
@@ -207,7 +212,7 @@ export const UsersPage: React.FC = () => {
       }
       setDeletingUser(null);
       showToast("账号已删除");
-      await loadUsers();
+      await Promise.all([loadUsers(), reloadStaff()]);
     } finally {
       setSubmitting(false);
     }
@@ -249,30 +254,34 @@ export const UsersPage: React.FC = () => {
 
       {!isAdmin && (
         <Callout>
-          {t("当前账号为普通成员权限，仅管理员可新建或编辑其他平台账号。")}
+          {t("当前账号为普通成员权限，仅可查看本人信息并修改登录密码。")}
         </Callout>
       )}
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {kpis.map((item) => {
-          const Icon = item.icon;
-          return (
-            <div
-              key={item.label}
-              className="flex items-center justify-between rounded-lg border border-slate-200/90 bg-white p-3.5 shadow-hairline"
-            >
-              <div>
-                <div className="text-xs font-medium text-slate-500">{t(item.label)}</div>
-                <div className="tabular-nums mt-1 text-2xl font-semibold text-slate-900">{item.value}</div>
-              </div>
-              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
-                <Icon className="h-4 w-4" />
-              </span>
-            </div>
-          );
-        })}
-      </div>
+      {isAdmin && (
+        <>
+          {/* KPI Strip */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {kpis.map((item) => {
+              const Icon = item.icon;
+              return (
+                <div
+                  key={item.label}
+                  className="flex items-center justify-between rounded-lg border border-slate-200/90 bg-white p-3.5 shadow-hairline"
+                >
+                  <div>
+                    <div className="text-xs font-medium text-slate-500">{t(item.label)}</div>
+                    <div className="tabular-nums mt-1 text-2xl font-semibold text-slate-900">{item.value}</div>
+                  </div>
+                  <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
+                    <Icon className="h-4 w-4" />
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
 
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-3.5">

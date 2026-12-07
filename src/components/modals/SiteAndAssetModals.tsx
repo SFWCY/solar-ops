@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Download, LocateFixed } from "lucide-react";
-import { d, people, siteTypes, today } from "@/data/seed";
+import { d, siteTypes, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { downloadSiteTemplate, parseSiteImportFile } from "@/lib/excel";
 import { useRouter } from "@/router/hash-router";
@@ -14,7 +14,7 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SiteFormModal: React.FC = () => {
-  const { modal, closeModal, getSite, saveChange, showToast } = useOps();
+  const { modal, closeModal, getSite, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -167,7 +167,7 @@ export const SiteFormModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("未分配") },
-                ...people.map((p) => ({ value: p, label: t(p) })),
+                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
               ]}
             />
           </FieldLabel>
@@ -482,7 +482,7 @@ export const EquipmentModal: React.FC = () => {
 };
 
 export const PartModal: React.FC = () => {
-  const { db, modal, closeModal, getSite, getTicket, tech, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getSite, getTicket, tech, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const open = modal.type === "part";
 
@@ -600,7 +600,7 @@ export const PartModal: React.FC = () => {
               value={actor}
               onValueChange={setActor}
               triggerClassName="w-full"
-              options={people.map((p) => ({ value: p, label: t(p) }))}
+              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
             />
           </FieldLabel>
           <FieldLabel label={t("说明")} className="sm:col-span-2">
@@ -622,7 +622,7 @@ export const PartModal: React.FC = () => {
 };
 
 export const PlanModal: React.FC = () => {
-  const { db, modal, closeModal, getPlan, getSite, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getPlan, getSite, assignablePeople, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const open = modal.type === "plan";
   const plan = open && modal.planId ? getPlan(modal.planId) : undefined;
@@ -760,7 +760,7 @@ export const PlanModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("生成待派工单") },
-                ...people.map((p) => ({ value: p, label: t(p) })),
+                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
               ]}
             />
           </FieldLabel>

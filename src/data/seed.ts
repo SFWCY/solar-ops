@@ -81,8 +81,8 @@ export const buildStages: { label: string; color: BadgeTone; evidence: string[] 
   { label: "施工中", color: "sky", evidence: ["施工过程", "组件阵列", "逆变器与汇流箱接线"] },
   { label: "施工完成", color: "teal", evidence: ["系统调试完成", "施工完工"] },
   { label: "双向电表安装完成", color: "violet", evidence: ["双向电表及铭牌"] },
-  { label: "并网手续提交完成", color: "amber", evidence: ["并网提交凭证（演示）"] },
-  { label: "并网审核通过", color: "emerald", evidence: ["并网审核通过凭证（演示）"] },
+  { label: "并网手续提交完成", color: "amber", evidence: ["并网提交凭证"] },
+  { label: "并网审核通过", color: "emerald", evidence: ["并网审核通过凭证"] },
 ];
 
 export const buildTeams = ["一队 · 华欣", "二队 · 七岩", "三队 · 碧武里"] as const;
@@ -318,38 +318,169 @@ export function seedData(): OpsDatabase {
     { id: "PT-02", date: d(-1), siteId: cha.id, ticketId: "WO-1038", name: "防水接头", amount: 2, unit: "个", actor: "阿南", notes: "屋顶配电柜维护" },
   ];
 
-  return migrateLifecycle({
+  const tracks: [string, string, number, number, number, number, string, number][] = [
+    ["金穗农舍", "巴蜀府", 12.702, 99.908, 0, 0, "house-6", 0],
+    ["南田屋顶", "碧武里府", 12.782, 99.917, 0, 1, "house-10", 0],
+    ["莲塘农户", "巴蜀府", 12.659, 99.883, 0, 0, "house-6", 1],
+    ["沙堤住户", "碧武里府", 12.752, 99.967, 1, 1, "house-6", -1],
+    ["芒果园屋顶", "碧武里府", 13.006, 99.923, 2, 2, "house-10", -6],
+    ["青竹小屋", "巴蜀府", 12.684, 99.918, 3, 0, "house-6", -12],
+    ["风铃农舍", "碧武里府", 12.82, 99.924, 4, 1, "house-10", -18],
+    ["朝露屋顶", "碧武里府", 12.907, 99.956, 5, 2, "house-6", -24],
+    ["雨树住户", "巴蜀府", 12.618, 99.92, 5, 0, "house-10", -32],
+  ];
+
+  const knownIds = new Set(sites.map((site) => site.id));
+  const stageEvidenceSamplePhotos: Record<number, Record<string, string[]>> = {
+    0: { 材料到场: ["./photos/materials-delivery.jpg"] },
+    1: {
+      施工过程: ["./photos/materials-delivery.jpg"],
+      组件阵列: ["./photos/roof-install.jpg"],
+      逆变器与汇流箱接线: ["./photos/inverter-wiring.jpg"],
+    },
+    2: { 系统调试完成: ["./photos/inverter-wiring.jpg"], 施工完工: ["./photos/roof-install.jpg"] },
+    3: { 双向电表及铭牌: ["./photos/bidirectional-meter.jpg"] },
+    4: { 并网提交凭证: ["./photos/bidirectional-meter.jpg"] },
+    5: { 并网审核通过凭证: ["./photos/roof-install.jpg"] },
+  };
+
+  const jobs: ConstructionJob[] = tracks.map(([name, region, lat, lng, stage, team, kitId, visit], index) => {
+    let suffix = 1301 + index;
+    while (knownIds.has("PV-" + suffix)) suffix += tracks.length;
+    const siteId = "PV-" + suffix;
+    knownIds.add(siteId);
+    const kit = demoKits.find((entry) => entry.id === kitId)!;
+    const transferred = index === tracks.length - 1;
+    sites.push({
+      id: siteId,
+      name,
+      region,
+      type: "农户屋顶",
+      capacity: kit.capacity,
+      lat,
+      lng,
+      owner: transferred ? "阿南" : "",
+      access: "沿示例道路从南侧入户。",
+      state: transferred ? "在管" : "待移交",
+      date: stage >= 2 ? d(visit + 1) : "",
+      contact: "演示住户 " + (index + 1),
+      phone: "",
+      address: region + "（演示定位）",
+      equipment: [],
+      ...(transferred ? { service: makeService(d(-8), "施工移交") } : {}),
+    });
+
+    const entries = Array.from({ length: stage + 1 }, (_, position) => {
+      const evidenceMap = stageEvidenceSamplePhotos[position] || {};
+      const selectedEvidence = position ? [buildStages[position].evidence[0]] : [];
+      const evidencePhotos: Record<string, string[]> = {};
+      for (const [evKey, imgs] of Object.entries(evidenceMap)) {
+        if (position === 0 || selectedEvidence.includes(evKey) || position === stage) {
+          evidencePhotos[evKey] = [...imgs];
+          if (!selectedEvidence.includes(evKey)) selectedEvidence.push(evKey);
+        }
+      }
+      return {
+        stage: position,
+        date: d(Math.min(0, visit + position)),
+        author: buildTeams[team],
+        notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
+        photos: [],
+        evidence: selectedEvidence,
+        evidencePhotos,
+      };
+    });
+
+    return {
+      siteId,
+      stage,
+      team: buildTeams[team],
+      installDate: d(visit),
+      kitId,
+      survey: {
+        meter: "DEMO-MTR-" + (index + 301),
+        date: d(Math.min(-1, visit - 2)),
+        notes: "现场确认屋面和入户位置。",
+        docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, true])),
+        docPhotos: {
+          frontPhoto: "./photos/house-front.jpg",
+          doorPhoto: "./photos/house-number.jpg",
+        },
+      },
+      entries,
+      handoff: transferred ? { date: d(-8), owner: "阿南" } : null,
+    };
+  });
+
+  const baseStock = [168, 12, 1, 20, 10];
+  const moves: StockMove[] = seedSkus.map((sku, index) => ({
+    id: "MV-" + (index + 1),
+    date: d(-40),
+    type: "期初",
+    operator: "林伟",
+    lines: [{ sku: sku.id, qty: baseStock[index] }],
+    notes: "虚构库存期初结存",
+  }));
+
+  moves.push({
+    id: "MV-6",
+    date: d(-3),
+    type: "入库",
+    operator: "林伟",
+    lines: [
+      { sku: "PV-550", qty: 56 },
+      { sku: "INV-6", qty: 6 },
+    ],
+    notes: "演示采购入库",
+  });
+
+  for (const job of jobs.filter((entry) => entry.stage > 0)) {
+    const kit = demoKits.find((entry) => entry.id === job.kitId)!;
+    for (const [sku, qty] of Object.entries(kit.amounts)) {
+      const opening = moves.find((entry) => entry.type === "期初" && entry.lines[0].sku === sku);
+      if (opening) opening.lines[0].qty += qty;
+    }
+    moves.push({
+      id: "MV-" + (moves.length + 1),
+      date: job.installDate,
+      type: "出库",
+      operator: "林伟",
+      team: job.team,
+      siteIds: [job.siteId],
+      lines: Object.entries(kit.amounts).map(([sku, qty]) => ({ sku, qty })),
+      notes: "演示安装发料",
+    });
+  }
+
+  return {
     sites,
     tickets,
     plans,
     templates,
     parts,
     replacements: [],
-    construction: [],
-    skus: [],
-    stockMoves: [],
-  });
+    construction: jobs,
+    skus: structuredClone(seedSkus),
+    stockMoves: moves.reverse(),
+    lifecycleVersion: 2,
+  };
 }
 
 export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
-  // Normalize initial created/log mismatch if an older cached seed existed
-  for (const ticket of data.tickets || []) {
-    if (
-      ticket.log?.length === 1 &&
-      ticket.log[0].label === "工单已登记" &&
-      ticket.created &&
-      ticket.log[0].at &&
-      ticket.log[0].at !== ticket.created &&
-      dayShift(ticket.created, 1) === ticket.log[0].at
-    ) {
-      ticket.log[0].at = ticket.created;
-    }
-  }
+  data.sites = data.sites || [];
+  data.tickets = data.tickets || [];
+  data.plans = data.plans || [];
+  data.templates = data.templates || [];
+  data.parts = data.parts || [];
+  data.replacements = data.replacements || [];
+  data.construction = data.construction || [];
+  data.skus = data.skus || [];
+  data.stockMoves = data.stockMoves || [];
 
-  // Compensate stuck active recurring plans whose current occurrence already has a completed ticket
-  for (const plan of data.plans || []) {
+  // Ensure completed active recurring tickets advance their plan next-due date consistently
+  for (const plan of data.plans) {
     if (!plan.active) continue;
-    const completedForCurrent = (data.tickets || []).find(
+    const completedForCurrent = data.tickets.find(
       (tk) => tk.planId === plan.id && tk.occurrence === plan.date && tk.status === "done"
     );
     if (completedForCurrent) {
@@ -360,150 +491,6 @@ export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
     }
   }
 
-  if (!data.lifecycleVersion || data.lifecycleVersion < 1) {
-    const tracks: [string, string, number, number, number, number, string, number][] = [
-      ["金穗农舍", "巴蜀府", 12.702, 99.908, 0, 0, "house-6", 0],
-      ["南田屋顶", "碧武里府", 12.782, 99.917, 0, 1, "house-10", 0],
-      ["莲塘农户", "巴蜀府", 12.659, 99.883, 0, 0, "house-6", 1],
-      ["沙堤住户", "碧武里府", 12.752, 99.967, 1, 1, "house-6", -1],
-      ["芒果园屋顶", "碧武里府", 13.006, 99.923, 2, 2, "house-10", -6],
-      ["青竹小屋", "巴蜀府", 12.684, 99.918, 3, 0, "house-6", -12],
-      ["风铃农舍", "碧武里府", 12.82, 99.924, 4, 1, "house-10", -18],
-      ["朝露屋顶", "碧武里府", 12.907, 99.956, 5, 2, "house-6", -24],
-      ["雨树住户", "巴蜀府", 12.618, 99.92, 5, 0, "house-10", -32],
-    ];
-
-    const knownIds = new Set(data.sites.map((site) => site.id));
-    const jobs: ConstructionJob[] = tracks.map(([name, region, lat, lng, stage, team, kitId, visit], index) => {
-      let suffix = 1301 + index;
-      while (knownIds.has("PV-" + suffix)) suffix += tracks.length;
-      const siteId = "PV-" + suffix;
-      knownIds.add(siteId);
-      const kit = demoKits.find((entry) => entry.id === kitId)!;
-      const transferred = index === tracks.length - 1;
-      data.sites.push({
-        id: siteId,
-        name,
-        region,
-        type: "农户屋顶",
-        capacity: kit.capacity,
-        lat,
-        lng,
-        owner: transferred ? "阿南" : "",
-        access: "沿示例道路从南侧入户。",
-        state: transferred ? "在管" : "待移交",
-        date: stage >= 2 ? d(visit + 1) : "",
-        contact: "演示住户 " + (index + 1),
-        phone: "",
-        address: region + "（演示定位）",
-        equipment: [],
-        ...(transferred ? { service: makeService(d(-8), "施工移交") } : {}),
-      });
-
-      const stageEvidenceSamplePhotos: Record<number, Record<string, string[]>> = {
-        0: { 材料到场: ["./photos/materials-delivery.jpg"] },
-        1: {
-          施工过程: ["./photos/materials-delivery.jpg"],
-          组件阵列: ["./photos/roof-install.jpg"],
-          逆变器与汇流箱接线: ["./photos/inverter-wiring.jpg"],
-        },
-        2: { 系统调试完成: ["./photos/inverter-wiring.jpg"], 施工完工: ["./photos/roof-install.jpg"] },
-        3: { 双向电表及铭牌: ["./photos/bidirectional-meter.jpg"] },
-        4: { "并网提交凭证（演示）": ["./photos/bidirectional-meter.jpg"] },
-        5: { "并网审核通过凭证（演示）": ["./photos/roof-install.jpg"] },
-      };
-
-      const entries = Array.from({ length: stage + 1 }, (_, position) => {
-        const evidenceMap = stageEvidenceSamplePhotos[position] || {};
-        const selectedEvidence = position ? [buildStages[position].evidence[0]] : [];
-        const evidencePhotos: Record<string, string[]> = {};
-        for (const [evKey, imgs] of Object.entries(evidenceMap)) {
-          if (position === 0 || selectedEvidence.includes(evKey) || position === stage) {
-            evidencePhotos[evKey] = [...imgs];
-            if (!selectedEvidence.includes(evKey)) selectedEvidence.push(evKey);
-          }
-        }
-        return {
-          stage: position,
-          date: d(Math.min(0, visit + position)),
-          author: buildTeams[team],
-          notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
-          photos: [],
-          evidence: selectedEvidence,
-          evidencePhotos,
-        };
-      });
-
-      return {
-        siteId,
-        stage,
-        team: buildTeams[team],
-        installDate: d(visit),
-        kitId,
-        survey: {
-          meter: "DEMO-MTR-" + (index + 301),
-          date: d(Math.min(-1, visit - 2)),
-          notes: "现场确认屋面和入户位置。",
-          docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, true])),
-          docPhotos: {
-            frontPhoto: "./photos/house-front.jpg",
-            doorPhoto: "./photos/house-number.jpg",
-          },
-        },
-        entries,
-        handoff: transferred ? { date: d(-8), owner: "阿南" } : null,
-      };
-    });
-
-    const baseStock = [168, 12, 1, 20, 10];
-    const moves: StockMove[] = seedSkus.map((sku, index) => ({
-      id: "MV-" + (index + 1),
-      date: d(-40),
-      type: "期初",
-      operator: "林伟",
-      lines: [{ sku: sku.id, qty: baseStock[index] }],
-      notes: "虚构库存期初结存",
-    }));
-
-    moves.push({
-      id: "MV-6",
-      date: d(-3),
-      type: "入库",
-      operator: "林伟",
-      lines: [
-        { sku: "PV-550", qty: 56 },
-        { sku: "INV-6", qty: 6 },
-      ],
-      notes: "演示采购入库",
-    });
-
-    for (const job of jobs.filter((entry) => entry.stage > 0)) {
-      const kit = demoKits.find((entry) => entry.id === job.kitId)!;
-      for (const [sku, qty] of Object.entries(kit.amounts)) {
-        const opening = moves.find((entry) => entry.type === "期初" && entry.lines[0].sku === sku);
-        if (opening) opening.lines[0].qty += qty;
-      }
-      moves.push({
-        id: "MV-" + (moves.length + 1),
-        date: job.installDate,
-        type: "出库",
-        operator: "林伟",
-        team: job.team,
-        siteIds: [job.siteId],
-        lines: Object.entries(kit.amounts).map(([sku, qty]) => ({ sku, qty })),
-        notes: "演示安装发料",
-      });
-    }
-
-    data.construction = jobs;
-    data.skus = structuredClone(seedSkus);
-    data.stockMoves = moves.reverse();
-    data.lifecycleVersion = 2;
-  }
-
-  if ((data.lifecycleVersion ?? 1) < 2) {
-    data.lifecycleVersion = 2;
-  }
-
+  data.lifecycleVersion = 2;
   return data;
 }

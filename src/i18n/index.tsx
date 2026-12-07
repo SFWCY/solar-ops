@@ -133,6 +133,12 @@ const extraDictionary = `
 确认新密码|Confirm new password|ยืนยันรหัสผ่านใหม่
 确认修改|Update password|อัปเดตรหัสผ่าน
 刷新|Refresh|รีเฟรช
+并网提交凭证|Grid application proof|หลักฐานยื่นขอเชื่อมสาย
+并网审核通过凭证|Grid approval proof|หลักฐานอนุมัติเชื่อมสาย
+前期勘查资料|Pre-construction survey documents|เอกสารสำรวจก่อนติดตั้ง
+历史指派人|Historical assignee|ผู้รับผิดชอบเดิม
+历史负责人|Historical owner|ผู้ดูแลเดิม
+当前账号为普通成员权限，仅可查看本人信息并修改登录密码。|Standard member view: inspect your own account and update your password.|สิทธิ์สมาชิกทั่วไป: ดูข้อมูลตนเองและเปลี่ยนรหัสผ่านได้เท่านั้น
 `;
 
 interface PatternEntry {

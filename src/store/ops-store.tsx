@@ -9,6 +9,20 @@ import {
   statusLabels,
   today,
 } from "@/data/seed";
+
+export interface StaffMember {
+  username: string;
+  displayName: string;
+  role: PlatformUser["role"];
+  team: string;
+}
+
+export interface StaffDirectoryEntry {
+  name: string;
+  roleLabel: string;
+  team: string;
+  username?: string;
+}
 import { useI18n } from "@/i18n";
 import { isOverdueTicket } from "@/lib/geo";
 import type {
@@ -204,12 +218,15 @@ export async function compressJpeg(file: File): Promise<string> {
   return dataUrl;
 }
 
-export async function uploadCompressedPhoto(file: File): Promise<string> {
+export async function uploadCompressedPhoto(
+  file: File,
+  scope: "field" | "id_doc" = "field"
+): Promise<string> {
   const { blob, dataUrl } = await compressJpegBlob(file);
   if (!getAccountName() || (typeof navigator !== "undefined" && !navigator.onLine)) {
     return dataUrl;
   }
-  const res = await apiFetch("api/photos", {
+  const res = await apiFetch(`api/photos?scope=${encodeURIComponent(scope)}`, {
     method: "POST",
     headers: { "Content-Type": "image/jpeg" },
     body: blob,
@@ -296,6 +313,9 @@ interface OpsContextValue {
   db: OpsDatabase;
   accountName?: string;
   currentUser: PlatformUser | null;
+  staffDirectory: StaffDirectoryEntry[];
+  assignablePeople: string[];
+  reloadStaff: () => Promise<void>;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
   refreshFromServer: (silent?: boolean) => Promise<void>;
@@ -335,13 +355,36 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
   const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
+  const pendingKey = useMemo(
+    () => (accountName ? `rixun-pending-sync:${accountName}` : ""),
+    [accountName]
+  );
+  const backupKey = useMemo(
+    () => (accountName ? `rixun-conflict-backup:${accountName}` : ""),
+    [accountName]
+  );
 
-  const [db, setDb] = useState<OpsDatabase>(() => loadDatabase(storageKey));
+  const initialPending = useMemo(() => {
+    if (!pendingKey) return null;
+    try {
+      const raw = localStorage.getItem(pendingKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { baseVersion?: number; db?: OpsDatabase };
+      if (typeof parsed.baseVersion === "number" && parsed.db) {
+        return { baseVersion: parsed.baseVersion, db: migrateLifecycle(parsed.db) };
+      }
+    } catch {
+      // ignore corrupted pending queue
+    }
+    return null;
+  }, [pendingKey]);
+
+  const [db, setDb] = useState<OpsDatabase>(() => initialPending?.db || loadDatabase(storageKey));
   const [tech, setTechState] = useState<string>(() => {
     try {
-      return localStorage.getItem("rixun-tech") || "阿南";
+      return localStorage.getItem("rixun-tech") || "";
     } catch {
-      return "阿南";
+      return "";
     }
   });
   const [online, setOnline] = useState<boolean>(() =>
@@ -359,6 +402,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         }
       : null
   );
+  const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
@@ -368,8 +412,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
 
   const dbRef = useRef<OpsDatabase>(db);
-  const serverVersionRef = useRef<number>(0);
-  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const serverVersionRef = useRef<number>(initialPending?.baseVersion ?? 0);
+  const pendingBaseVersionRef = useRef<number | null>(initialPending?.baseVersion ?? null);
+  const dirtySeqRef = useRef<number>(initialPending ? 1 : 0);
+  const inFlightRef = useRef<boolean>(false);
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
   const toastTimerRef = useRef<number | undefined>(undefined);
 
@@ -417,47 +463,100 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [storageKey]
   );
 
-  const enqueueServerPush = useCallback(
-    (snapshot: OpsDatabase) => {
-      if (!accountName) return;
-      saveChainRef.current = saveChainRef.current
-        .catch(() => undefined)
-        .then(async () => {
-          if (typeof navigator !== "undefined" && !navigator.onLine) {
-            setSyncStatus("offline");
-            return;
-          }
-          setSyncStatus("syncing");
-          const res = await apiFetch("api/state", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ baseVersion: serverVersionRef.current, db: snapshot }),
-          });
-          if (res.ok) {
-            const payload = (await res.json()) as { version: number; updatedAt: number };
-            serverVersionRef.current = payload.version;
-            setLastSyncedAt((payload.updatedAt || Math.floor(Date.now() / 1000)) * 1000);
+  const persistPending = useCallback(
+    (baseVersion: number | null, snapshot: OpsDatabase) => {
+      if (!pendingKey) return;
+      try {
+        if (baseVersion === null) {
+          localStorage.removeItem(pendingKey);
+        } else {
+          localStorage.setItem(pendingKey, JSON.stringify({ baseVersion, db: snapshot }));
+        }
+      } catch {
+        // ignore storage quota failure when synced
+      }
+    },
+    [pendingKey]
+  );
+
+  const flushPendingSync = useCallback(async () => {
+    if (!accountName || inFlightRef.current || pendingBaseVersionRef.current === null) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setSyncStatus("offline");
+      return;
+    }
+    inFlightRef.current = true;
+    setSyncStatus("syncing");
+    try {
+      while (pendingBaseVersionRef.current !== null) {
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          setSyncStatus("offline");
+          return;
+        }
+        const sentBaseVersion = pendingBaseVersionRef.current;
+        const sentSeq = dirtySeqRef.current;
+        const snapshot = structuredClone(dbRef.current);
+
+        const res = await apiFetch("api/state", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ baseVersion: sentBaseVersion, db: snapshot }),
+        });
+
+        if (res.ok) {
+          const payload = (await res.json()) as { version: number; updatedAt: number };
+          serverVersionRef.current = payload.version;
+          setLastSyncedAt((payload.updatedAt || Math.floor(Date.now() / 1000)) * 1000);
+          if (dirtySeqRef.current === sentSeq) {
+            pendingBaseVersionRef.current = null;
+            persistPending(null, snapshot);
             setSyncStatus("synced");
             return;
           }
-          if (res.status === 409) {
-            const conflict = (await res.json()) as {
-              version: number;
-              updatedAt?: number;
-              db?: OpsDatabase;
-            };
-            if (conflict.db) {
-              applyRemoteDb(conflict.db, conflict.version, conflict.updatedAt);
+          pendingBaseVersionRef.current = payload.version;
+          persistPending(payload.version, dbRef.current);
+          continue;
+        }
+
+        if (res.status === 409) {
+          const conflict = (await res.json()) as {
+            version: number;
+            initialized?: boolean;
+            updatedAt?: number;
+            db?: OpsDatabase | null;
+          };
+          // Discard any stale queued edits immediately so subsequent snapshots cannot overwrite newer remote writes
+          pendingBaseVersionRef.current = null;
+          persistPending(null, snapshot);
+          if (backupKey) {
+            try {
+              localStorage.setItem(
+                backupKey,
+                JSON.stringify({ savedAt: Date.now(), conflictedDb: snapshot })
+              );
+            } catch {
+              // ignore backup quota failure
             }
-            setSyncStatus("conflict");
-            showToast("其他设备已更新数据，已同步最新版本，请核对后重试。");
-            return;
           }
-          setSyncStatus("offline");
-        });
-    },
-    [accountName, applyRemoteDb, showToast]
-  );
+          if (conflict.db) {
+            applyRemoteDb(conflict.db, conflict.version, conflict.updatedAt);
+          } else {
+            serverVersionRef.current = conflict.version;
+          }
+          setSyncStatus("conflict");
+          showToast("其他设备已更新数据，已同步最新版本，请核对后重试。");
+          return;
+        }
+
+        setSyncStatus("offline");
+        return;
+      }
+    } catch {
+      setSyncStatus("offline");
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, [accountName, applyRemoteDb, backupKey, persistPending, showToast]);
 
   const hydratedRef = useRef(false);
   const modalTypeRef = useRef(modal.type);
@@ -465,9 +564,26 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     modalTypeRef.current = modal.type;
   }, [modal.type]);
 
+  const reloadStaff = useCallback(async () => {
+    if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    try {
+      const res = await apiFetch("api/staff");
+      if (res.ok) {
+        const data = (await res.json()) as { staff?: StaffMember[] };
+        if (Array.isArray(data.staff)) setStaffList(data.staff);
+      }
+    } catch {
+      // ignore network error
+    }
+  }, [accountName]);
+
   const refreshFromServer = useCallback(
     async (silent = false) => {
       if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+      if (pendingBaseVersionRef.current !== null) {
+        await flushPendingSync();
+        if (pendingBaseVersionRef.current !== null) return;
+      }
       try {
         if (silent && hydratedRef.current) {
           const verRes = await apiFetch("api/state/version");
@@ -483,13 +599,18 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           initialized: boolean;
           version: number;
           updatedAt?: number;
-          db?: OpsDatabase;
+          db?: OpsDatabase | null;
         };
         if (!data.initialized) {
           const initial = seedData();
-          applyRemoteDb(initial, 0);
+          serverVersionRef.current = data.version;
+          dbRef.current = initial;
+          setDb(initial);
           hydratedRef.current = true;
-          enqueueServerPush(initial);
+          dirtySeqRef.current += 1;
+          pendingBaseVersionRef.current = data.version;
+          persistPending(data.version, initial);
+          await flushPendingSync();
         } else if (data.db) {
           applyRemoteDb(data.db, data.version, data.updatedAt);
           hydratedRef.current = true;
@@ -500,7 +621,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         if (!silent) showToast("同步失败，请检查网络连接。");
       }
     },
-    [accountName, applyRemoteDb, enqueueServerPush, showToast]
+    [accountName, applyRemoteDb, flushPendingSync, persistPending, showToast]
   );
 
   const saveChange = useCallback(
@@ -510,19 +631,23 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       try {
         localStorage.setItem(storageKey, JSON.stringify(base));
       } catch {
-        // non-fatal when synced to server; warn only in offline standalone mode
         if (!accountName) {
           throw new Error("浏览器存储空间不足或写入受限。请减少照片数量后重试。");
         }
       }
+      dirtySeqRef.current += 1;
+      if (pendingBaseVersionRef.current === null) {
+        pendingBaseVersionRef.current = serverVersionRef.current;
+      }
       dbRef.current = base;
       setDb(base);
       if (accountName) {
-        enqueueServerPush(base);
+        persistPending(pendingBaseVersionRef.current, base);
+        void flushPendingSync();
       }
       return result;
     },
-    [accountName, enqueueServerPush, storageKey]
+    [accountName, flushPendingSync, persistPending, storageKey]
   );
 
   const transitionTicket = useCallback(
@@ -709,8 +834,12 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
-      resumeOffline();
-      void refreshFromServer(true);
+      void (async () => {
+        await flushPendingSync();
+        resumeOffline();
+        await refreshFromServer(true);
+        await reloadStaff();
+      })();
     };
     const onOffline = () => {
       setOnline(false);
@@ -722,7 +851,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [refreshFromServer, resumeOffline]);
+  }, [flushPendingSync, refreshFromServer, reloadStaff, resumeOffline]);
 
   // Initial server hydration + plan initialization + periodic background sync across devices
   const initOnceRef = useRef(false);
@@ -747,15 +876,22 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       try {
         const meRes = await apiFetch("api/me");
         if (meRes.ok && !cancelled) {
-          setCurrentUser((await meRes.json()) as PlatformUser);
+          const me = (await meRes.json()) as PlatformUser;
+          setCurrentUser(me);
+          if (me.role === "field") {
+            setTechState(me.displayName);
+          } else {
+            setTechState((prev) => prev || me.displayName);
+          }
         }
       } catch {
         // ignore
       }
+      if (!cancelled) await reloadStaff();
       if (!cancelled) {
         await refreshFromServer(true);
       }
-      if (!cancelled && hydratedRef.current && !initOnceRef.current) {
+      if (!cancelled && (hydratedRef.current || pendingBaseVersionRef.current !== null) && !initOnceRef.current) {
         initOnceRef.current = true;
         try {
           generatePlans(false);
@@ -769,7 +905,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     })();
 
     const onFocus = () => {
-      if (modalTypeRef.current === "none") void refreshFromServer(true);
+      if (modalTypeRef.current === "none") {
+        void refreshFromServer(true);
+        void reloadStaff();
+      }
     };
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && modalTypeRef.current === "none") {
@@ -782,7 +921,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [accountName, generatePlans, refreshFromServer, resumeOffline]);
+  }, [accountName, generatePlans, refreshFromServer, reloadStaff, resumeOffline]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -796,6 +935,52 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const staffDirectory = useMemo<StaffDirectoryEntry[]>(() => {
+    const roleLabelMap: Record<PlatformUser["role"], string> = {
+      admin: "管理员",
+      dispatcher: "调度员",
+      field: "现场工程",
+    };
+    const map = new Map<string, StaffDirectoryEntry>();
+    for (const s of staffList) {
+      const name = (s.displayName || s.username).trim();
+      if (!name) continue;
+      map.set(name, {
+        name,
+        roleLabel: roleLabelMap[s.role] || "现场工程",
+        team: s.team || "",
+        username: s.username,
+      });
+    }
+    for (const tk of db.tickets) {
+      if (tk.owner && !map.has(tk.owner)) {
+        map.set(tk.owner, { name: tk.owner, roleLabel: "历史指派人", team: "" });
+      }
+    }
+    for (const s of db.sites) {
+      if (s.owner && !map.has(s.owner)) {
+        map.set(s.owner, { name: s.owner, roleLabel: "历史负责人", team: "" });
+      }
+    }
+    for (const pl of db.plans) {
+      if (pl.owner && !map.has(pl.owner)) {
+        map.set(pl.owner, { name: pl.owner, roleLabel: "历史负责人", team: "" });
+      }
+    }
+    return Array.from(map.values());
+  }, [staffList, db.tickets, db.sites, db.plans]);
+
+  const assignablePeople = useMemo(
+    () => staffDirectory.map((item) => item.name),
+    [staffDirectory]
+  );
+
+  useEffect(() => {
+    if (!tech && assignablePeople.length > 0) {
+      setTechState(assignablePeople[0]);
+    }
+  }, [tech, assignablePeople]);
+
   const siteMap = useMemo(() => new Map(db.sites.map((s) => [s.id, s])), [db.sites]);
   const reminders = useMemo(() => computeReminders(db), [db]);
   const stockBalance = useMemo(() => computeStockBalance(db), [db]);
@@ -806,10 +991,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       db,
       accountName,
       currentUser,
+      staffDirectory,
+      assignablePeople,
+      reloadStaff,
       syncStatus,
       lastSyncedAt,
       refreshFromServer,
-      tech,
+      tech: tech || assignablePeople[0] || currentUser?.displayName || "",
       setTech,
       online,
       modal,
@@ -839,6 +1027,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       db,
       accountName,
       currentUser,
+      staffDirectory,
+      assignablePeople,
+      reloadStaff,
       syncStatus,
       lastSyncedAt,
       refreshFromServer,

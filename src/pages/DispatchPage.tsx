@@ -1,6 +1,6 @@
 import React from "react";
 import { ArrowUpRight, Map as MapIcon } from "lucide-react";
-import { dayShift, people, teams, today } from "@/data/seed";
+import { dayShift, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { isOpenTicket } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
@@ -13,7 +13,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const DispatchPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal } = useOps();
+  const { db, getSite, setModal, staffDirectory } = useOps();
 
   const start =
     /^\d{4}-\d{2}-\d{2}$/.test(params.start || "") && !isNaN(Date.parse(params.start))
@@ -159,17 +159,19 @@ export const DispatchPage: React.FC = () => {
         <Card>
           <CardHeader title={t("人员负荷")} />
           <div className="divide-y divide-slate-100">
-            {people.map((person, index) => {
+            {staffDirectory.map((member) => {
+              const person = member.name;
               const mine = db.tickets.filter((tk) => tk.owner === person && isOpenTicket(tk));
               const weekCount = mine.filter((tk) => dates.includes(tk.due)).length;
               const pct = Math.min(100, Math.round((mine.length / 6) * 100));
+              const subtitle = member.team ? `${t(member.roleLabel)} · ${t(member.team)}` : t(member.roleLabel);
               return (
                 <div key={person} className="flex items-center justify-between gap-4 px-4 py-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-[13px] font-semibold text-slate-900">{t(person)}</span>
                       <span className="text-xs text-slate-500">
-                        {t(teams[index])} · {t("本周 {0} 项", fmt(weekCount))}
+                        {subtitle} · {t("本周 {0} 项", fmt(weekCount))}
                       </span>
                     </div>
                     <div className="mt-1.5 h-1.5 w-full max-w-[220px] overflow-hidden rounded-full bg-slate-100">

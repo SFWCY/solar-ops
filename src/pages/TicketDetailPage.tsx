@@ -230,12 +230,12 @@ export const TicketDetailPage: React.FC = () => {
           {isOverdueTicket(ticket) && <Badge tone="rose">{t("已逾期")}</Badge>}
         </div>
         {currentStepIdx >= 0 && (
-          <ol className="flex flex-1 items-center gap-2 overflow-x-auto">
+          <ol className="grid flex-1 grid-cols-2 gap-2 sm:flex sm:items-center sm:gap-2">
             {stages.map((st, idx) => {
               const complete = idx < currentStepIdx;
               const current = idx === currentStepIdx;
               return (
-                <li key={st.key} className="flex flex-1 items-center gap-2 last:flex-none">
+                <li key={st.key} className="flex items-center gap-2 sm:flex-1 sm:last:flex-none">
                   <span className="flex items-center gap-1.5 whitespace-nowrap text-xs font-medium">
                     <span
                       className={cn(
