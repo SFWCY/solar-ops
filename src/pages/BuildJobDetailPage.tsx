@@ -15,7 +15,7 @@ import { PhotoGallery, type PhotoItem } from "@/components/ui/PhotoGallery";
 export const BuildJobDetailPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getBuild, getSite, resolvePersonName, setModal } = useOps();
+  const { db, getBuild, getSite, resolvePersonName, setModal, currentUser, isAdmin, canRecordFieldWork } = useOps();
 
   const job = getBuild(params.id);
   const site = getSite(params.id);
@@ -49,18 +49,73 @@ export const BuildJobDetailPage: React.FC = () => {
   if (!job || !site) {
     return (
       <PageHeader
-        title={t("施工记录未找到")}
+        title={t(currentUser?.role === "surveyor" ? "勘查记录未找到" : "施工记录未找到")}
         actions={
           <Button variant="secondary" onClick={() => navigate("build")}>
-            {t("返回勘查与施工")}
+            {t(currentUser?.role === "surveyor" ? "我的勘查" : "返回勘查与施工")}
           </Button>
         }
       />
     );
   }
 
-  const kit = demoKits.find((k) => k.id === job.kitId);
   const nav = googleNavUrl(site);
+  if (currentUser?.role === "surveyor") {
+    const details = [
+      ["住户姓名", site.contact],
+      ["电表号", job.survey.meter],
+      ["勘查日期", job.survey.date],
+      ["所在区域", site.region],
+      ["精确定位", coordinates(site) ? `${site.lat}, ${site.lng}` : ""],
+      ["地址 / 到达说明", [site.address, site.access].filter(Boolean).join(" · ")],
+    ];
+    return (
+      <div className="space-y-4">
+        <PageHeader
+          title={site.name}
+          subtitle={`${site.id} · ${site.region}`}
+          actions={
+            <>
+              <Button variant="secondary" onClick={() => navigate("build")}>{t("我的勘查")}</Button>
+              {!job.surveyLocked && (
+                <Button variant="primary" onClick={() => setModal({ type: "build-survey", siteId: site.id })}>
+                  {t("编辑勘查")}
+                </Button>
+              )}
+            </>
+          }
+        />
+        <Card>
+          <CardHeader title={t("前期勘查")} actions={
+            nav && <a className="flex items-center gap-1.5 text-sm font-medium text-emerald-700" href={nav} target="_blank" rel="noreferrer">
+              <Navigation className="h-4 w-4" />{t("Google 导航")}
+            </a>
+          } />
+          <div className="space-y-4 p-4">
+            {job.surveyLocked && <p className="text-sm text-slate-500">{t("施工已开始，勘查资料已锁定。")}</p>}
+            <dl className="grid grid-cols-2 gap-3">
+              {details.map(([label, value]) => (
+                <div key={label} className="min-w-0">
+                  <dt className="text-xs text-slate-500">{t(label)}</dt>
+                  <dd className="mt-1 break-words text-sm text-slate-900">{value || "—"}</dd>
+                </div>
+              ))}
+            </dl>
+            {job.survey.notes && <p className="whitespace-pre-wrap text-sm text-slate-700">{job.survey.notes}</p>}
+          </div>
+        </Card>
+        <Card>
+          <CardHeader title={t("勘查资料照片")} />
+          <div className="p-4">
+            {allWorkflowPhotos.length ? <PhotoGallery photos={allWorkflowPhotos} downloadPrefix={site.id} /> :
+              <EmptyState message={t("尚未上传照片")} />}
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  const kit = demoKits.find((k) => k.id === job.kitId);
   const issueMove = db.stockMoves.find(
     (move) => move.type === "出库" && move.siteIds?.includes(job.siteId)
   );
@@ -87,7 +142,7 @@ export const BuildJobDetailPage: React.FC = () => {
                 {t("Google 导航")}
               </a>
             )}
-            {job.stage < 5 ? (
+            {canRecordFieldWork && !!job.survey.date && job.stage < 5 ? (
               <Button
                 variant="primary"
                 onClick={() =>
@@ -97,7 +152,7 @@ export const BuildJobDetailPage: React.FC = () => {
                 <Check className="h-4 w-4" />
                 {t("进入下一阶段")}
               </Button>
-            ) : !job.handoff ? (
+            ) : isAdmin && job.stage === 5 && !job.handoff ? (
               <Button
                 variant="primary"
                 onClick={() => setModal({ type: "build-handoff", siteId: job.siteId })}
@@ -105,12 +160,12 @@ export const BuildJobDetailPage: React.FC = () => {
                 <ClipboardCheck className="h-4 w-4" />
                 {t("移交运维")}
               </Button>
-            ) : (
+            ) : job.handoff ? (
               <Button variant="primary" onClick={() => navigate("site", { id: site.id })}>
                 <Sun className="h-4 w-4" />
                 {t("查看运维档案")}
               </Button>
-            )}
+            ) : null}
           </>
         }
       />
@@ -215,7 +270,7 @@ export const BuildJobDetailPage: React.FC = () => {
                         <Badge tone="slate">{t("{0} 张照片", fmt(stagePhotos.length))}</Badge>
                       )}
                     </div>
-                    {idx <= job.stage && (
+                    {canRecordFieldWork && idx <= job.stage && (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -292,7 +347,7 @@ export const BuildJobDetailPage: React.FC = () => {
           <Card>
             <CardHeader
               title={t("前期勘查")}
-              actions={
+              actions={isAdmin && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -300,7 +355,7 @@ export const BuildJobDetailPage: React.FC = () => {
                 >
                   {t("编辑勘查")}
                 </Button>
-              }
+              )}
             />
             <div className="space-y-3 p-4">
               <dl className="grid grid-cols-2 gap-3 text-[13px]">
@@ -316,6 +371,12 @@ export const BuildJobDetailPage: React.FC = () => {
                   <dt className="text-xs text-slate-500">{t("勘查日期")}</dt>
                   <dd className="tabular-nums mt-0.5 text-slate-800">{job.survey.date}</dd>
                 </div>
+                {job.surveyor && (
+                  <div>
+                    <dt className="text-xs text-slate-500">{t("勘查负责人")}</dt>
+                    <dd className="mt-0.5 text-slate-800">{resolvePersonName(job.surveyor)}</dd>
+                  </div>
+                )}
                 <div>
                   <dt className="text-xs text-slate-500">{t("所在区域")}</dt>
                   <dd className="mt-0.5 text-slate-800">{t(site.region)}</dd>
@@ -339,7 +400,7 @@ export const BuildJobDetailPage: React.FC = () => {
               </dl>
 
               <div className="divide-y divide-slate-100 rounded-md border border-slate-200">
-                {surveyEvidence.map(([key, label]) => {
+                {surveyEvidence.filter(([key]) => currentUser?.role !== "field" || !["idCopy", "householdCopy"].includes(key)).map(([key, label]) => {
                   const photo = job.survey.docPhotos?.[key];
                   const hasPhoto = isSafePhotoSrc(photo);
                   return (

@@ -32,7 +32,7 @@ import { Select } from "@/components/ui/Select";
 import { Sheet } from "@/components/ui/Sheet";
 
 export const TicketDrawer: React.FC = () => {
-  const { modal, closeModal, setModal, getTicket, getSite, resolvePersonName, transitionTicket } = useOps();
+  const { modal, closeModal, setModal, getTicket, getSite, resolvePersonName, transitionTicket, isAdmin, canRecordFieldWork } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -44,10 +44,11 @@ export const TicketDrawer: React.FC = () => {
   if (!open || !ticket) return null;
 
   const renderPrimaryAction = (tk: Ticket) => {
+    if (!canRecordFieldWork) return null;
     if (tk.offline) return null;
     switch (tk.status) {
       case "new":
-        return (
+        return !isAdmin ? null : (
           <Button variant="primary" onClick={() => setModal({ type: "assign", ticketIds: [tk.id] })}>
             <UserRoundPlus className="h-4 w-4" />
             {t("安排派工")}
@@ -68,7 +69,7 @@ export const TicketDrawer: React.FC = () => {
           </Button>
         );
       case "review":
-        return (
+        return !isAdmin ? null : (
           <Button variant="primary" onClick={() => setModal({ type: "review-ticket", ticketId: tk.id })}>
             <Check className="h-4 w-4" />
             {t("验收通过")}
@@ -180,7 +181,7 @@ export const TicketDrawer: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
           {renderPrimaryAction(ticket)}
-          {["assigned", "paused", "working"].includes(ticket.status) && (
+          {isAdmin && ["assigned", "paused", "working"].includes(ticket.status) && (
             <Button
               variant="secondary"
               onClick={() => setModal({ type: "assign", ticketIds: [ticket.id] })}
@@ -207,7 +208,7 @@ export const TicketDrawer: React.FC = () => {
 
 export const TicketFormModal: React.FC = () => {
   const { db, modal, closeModal, getTicket, getSite, apiMutate, showToast } = useOps();
-  const staffOptions = useStaffOptions();
+  const staffOptions = useStaffOptions(true);
   const { t, fmt } = useI18n();
   const { navigate } = useRouter();
 
@@ -423,7 +424,7 @@ export const AssignModal: React.FC = () => {
     assignablePeople,
     canonicalPersonId,
   } = useOps();
-  const staffOptions = useStaffOptions();
+  const staffOptions = useStaffOptions(true);
   const { t } = useI18n();
 
   const open = modal.type === "assign";

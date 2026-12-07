@@ -154,7 +154,7 @@ export interface ConstructionStageEntry {
 export interface PlatformUser {
   username: string;
   displayName: string;
-  role: "admin" | "dispatcher" | "field";
+  role: "admin" | "dispatcher" | "field" | "surveyor";
   team: string;
   active: boolean;
   createdAt: number;
@@ -166,6 +166,8 @@ export interface ConstructionJob {
   team: string;
   installDate: string;
   kitId: string;
+  surveyor?: string;
+  surveyLocked?: boolean;
   survey: ConstructionSurvey;
   entries: ConstructionStageEntry[];
   handoff: { date: string; owner: string } | null;

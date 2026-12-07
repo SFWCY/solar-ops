@@ -2,6 +2,7 @@ import React from "react";
 import {
   ArrowLeft,
   ClipboardList,
+  HardHat,
   Map as MapIcon,
   Menu,
   Monitor,
@@ -10,6 +11,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { buildHashUrl, getDesktopReturnHref, useRouter, type PageName } from "@/router/hash-router";
+import { canViewPage, homePage } from "@/lib/access";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
 
@@ -23,7 +25,9 @@ const routeToMobileNav = (page: PageName): PageName => {
 export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { page, navigate } = useRouter();
   const { t } = useI18n();
-  const { tech, setModal } = useOps();
+  const { tech, setModal, currentUser } = useOps();
+  const role = currentUser?.role;
+  const home = homePage(role, true);
 
   const active = routeToMobileNav(page);
   const isSubPage = page !== active;
@@ -33,9 +37,9 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
     tickets: "工单管理",
     map: "运维地图",
     sites: "站点档案",
-    build: "勘查与施工",
+    build: role === "surveyor" ? "我的勘查" : "勘查与施工",
     warehouse: "仓库管理",
-    users: "账号管理",
+    users: role === "admin" ? "账号管理" : "我的账号",
   };
   const heading = titles[active] || "日巡现场";
 
@@ -59,10 +63,10 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
               </a>
             ) : (
               <a
-                href="#/field"
+                href={buildHashUrl(home)}
                 onClick={(e) => {
                   e.preventDefault();
-                  navigate("field");
+                  navigate(home);
                 }}
                 aria-label={t("移动工作台")}
                 className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white"
@@ -92,7 +96,7 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
         {/* 5-Tab Bottom Nav */}
         <nav
           aria-label={t("移动导航")}
-          className="grid shrink-0 grid-cols-5 border-t border-slate-200 bg-white px-1.5 pb-[max(6px,env(safe-area-inset-bottom))] pt-1.5"
+          className="flex shrink-0 border-t border-slate-200 bg-white px-1.5 pb-[max(6px,env(safe-area-inset-bottom))] pt-1.5"
         >
           {(
             [
@@ -100,8 +104,9 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
               ["tickets", "工单", ClipboardList, { owner: tech }],
               ["map", "地图", MapIcon, {}],
               ["sites", "站点", Sun, {}],
+              ...(role === "surveyor" ? [["build", "我的勘查", HardHat, {}]] : []),
             ] as [PageName, string, React.FC<{ className?: string }>, Record<string, string>][]
-          ).map(([id, label, Icon, q]) => {
+          ).filter(([id]) => canViewPage(role, id)).map(([id, label, Icon, q]) => {
             const isActive = active === id;
             return (
               <a
@@ -113,7 +118,7 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 }}
                 aria-current={isActive ? "page" : undefined}
                 className={cn(
-                  "flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-colors",
+                  "flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-colors",
                   isActive ? "bg-emerald-50 text-emerald-700" : "text-slate-500 hover:bg-slate-50"
                 )}
               >
@@ -126,7 +131,7 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
             type="button"
             onClick={() => setModal({ type: "more-menu" })}
             className={cn(
-              "flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-colors",
+              "flex min-h-[48px] flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-colors",
               !["field", "tickets", "map", "sites"].includes(active)
                 ? "bg-emerald-50 text-emerald-700"
                 : "text-slate-500 hover:bg-slate-50"

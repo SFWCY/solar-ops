@@ -31,14 +31,14 @@ import { SegmentedTabs } from "@/components/ui/Tabs";
 export const FieldMobilePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt, visitDate } = useI18n();
-  const { db, tech, setTech, currentUser, matchesPerson, online, getSite, setModal, transitionTicket } = useOps();
+  const { db, tech, setTech, currentUser, canRecordFieldWork, matchesPerson, online, getSite, setModal, transitionTicket } = useOps();
   const staffOptions = useStaffOptions();
   const isFieldOnly = currentUser?.role === "field";
   const activePerson = isFieldOnly ? currentUser.username : tech;
 
   const tab = params.tab || "";
 
-  const mine = db.tickets.filter((tk) => matchesPerson(tk.owner, activePerson));
+  const mine = isFieldOnly ? db.tickets : db.tickets.filter((tk) => matchesPerson(tk.owner, activePerson));
   const open = mine.filter(isOpenTicket);
   const due = open.filter((tk) => tk.due === today);
   const late = open.filter(isOverdueTicket);
@@ -60,7 +60,7 @@ export const FieldMobilePage: React.FC = () => {
   const remaining = nextTask ? list.filter((tk) => tk.id !== nextTask.id) : list;
 
   const renderAction = (tk: Ticket) => {
-    if (tk.offline) return null;
+    if (tk.offline || !canRecordFieldWork) return null;
     switch (tk.status) {
       case "assigned":
         return (
@@ -233,14 +233,14 @@ export const FieldMobilePage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         <h2 className="text-sm font-semibold text-slate-900">{t("作业安排")}</h2>
         <div className="flex items-center gap-3">
-          <button
+          {!isFieldOnly && <button
             type="button"
             onClick={() => navigate("warehouse")}
             className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:underline"
           >
             <Warehouse className="h-3.5 w-3.5" />
             {t("仓库管理")}
-          </button>
+          </button>}
           <button
             type="button"
             onClick={() => navigate("build")}

@@ -13,7 +13,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const DispatchPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal, staffDirectory, resolvePersonName, matchesPerson } = useOps();
+  const { db, isAdmin, getSite, setModal, staffDirectory, resolvePersonName, matchesPerson } = useOps();
 
   const start =
     /^\d{4}-\d{2}-\d{2}$/.test(params.start || "") && !isNaN(Date.parse(params.start))
@@ -143,13 +143,13 @@ export const DispatchPage: React.FC = () => {
                       {t(getSite(tk.siteId)?.name || "")} · {tk.due}
                     </div>
                   </div>
-                  <Button
+                  {isAdmin && <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => setModal({ type: "assign", ticketIds: [tk.id] })}
                   >
                     {t("派工")}
-                  </Button>
+                  </Button>}
                 </div>
               ))
             )}

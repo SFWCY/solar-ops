@@ -21,7 +21,7 @@ import { Select } from "@/components/ui/Select";
 export const SitesPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, resolvePersonName, setModal } = useOps();
+  const { db, isAdmin, resolvePersonName, setModal } = useOps();
 
   const { q = "", r = "", s = "", p = "1" } = params;
 
@@ -64,10 +64,10 @@ export const SitesPage: React.FC = () => {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => setModal({ type: "site-import" })}>
+                  {isAdmin && <DropdownMenuItem onSelect={() => setModal({ type: "site-import" })}>
                     <Upload className="h-4 w-4 text-slate-400" />
                     {t("Excel 导入")}
-                  </DropdownMenuItem>
+                  </DropdownMenuItem>}
                   <DropdownMenuItem onSelect={() => exportSitesWorkbook(db.sites)}>
                     <Download className="h-4 w-4 text-slate-400" />
                     {t("导出 Excel")}
@@ -76,20 +76,20 @@ export const SitesPage: React.FC = () => {
               </DropdownMenu>
             ) : (
               <>
-                <Button variant="secondary" onClick={() => setModal({ type: "site-import" })}>
+                {isAdmin && <Button variant="secondary" onClick={() => setModal({ type: "site-import" })}>
                   <Upload className="h-4 w-4 text-slate-500" />
                   {t("Excel 导入")}
-                </Button>
+                </Button>}
                 <Button variant="secondary" onClick={() => exportSitesWorkbook(db.sites)}>
                   <Download className="h-4 w-4 text-slate-500" />
                   {t("导出 Excel")}
                 </Button>
               </>
             )}
-            <Button variant="primary" onClick={() => setModal({ type: "site-form" })}>
+            {isAdmin && <Button variant="primary" onClick={() => setModal({ type: "site-form" })}>
               <Plus className="h-4 w-4" />
               {t("新增站点")}
-            </Button>
+            </Button>}
           </>
         }
       />

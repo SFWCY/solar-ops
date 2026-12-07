@@ -13,7 +13,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const PlansPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, resolvePersonName, setModal, generatePlans } = useOps();
+  const { db, isAdmin, getSite, resolvePersonName, setModal, generatePlans } = useOps();
 
   const isTemplate = params.tab === "templates";
   const selected = db.plans.filter(
@@ -26,7 +26,7 @@ export const PlansPage: React.FC = () => {
         title={t("巡检计划")}
         subtitle={t("按固定周期或实际完工时间排下一次作业，并用检查清单记录现场结果。")}
         actions={
-          isTemplate ? (
+          isAdmin && (isTemplate ? (
             <Button variant="primary" onClick={() => setModal({ type: "template" })}>
               <Plus className="h-4 w-4" />
               {t("新建模板")}
@@ -42,7 +42,7 @@ export const PlansPage: React.FC = () => {
                 {t("新建计划")}
               </Button>
             </>
-          )
+          ))
         }
       />
 
@@ -80,13 +80,13 @@ export const PlansPage: React.FC = () => {
                         {tp.items.map((item) => t(item)).join(" · ")}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <Button
+                        {isAdmin && <Button
                           variant="secondary"
                           size="sm"
                           onClick={() => setModal({ type: "template", templateId: tp.id })}
                         >
                           {t("编辑")}
-                        </Button>
+                        </Button>}
                       </td>
                     </tr>
                   ))}
@@ -180,13 +180,13 @@ export const PlansPage: React.FC = () => {
                             )}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <Button
+                            {isAdmin && <Button
                               variant="secondary"
                               size="sm"
                               onClick={() => setModal({ type: "plan", planId: plan.id })}
                             >
                               {t("编辑")}
-                            </Button>
+                            </Button>}
                           </td>
                         </tr>
                       );

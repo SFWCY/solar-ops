@@ -10,6 +10,39 @@ export const locales: Record<Language, { label: string; document: string; title:
 };
 
 const extraDictionary = `
+# Account roles and surveys
+高级管理员|Senior administrator|ผู้ดูแลระบบระดับสูง
+普通管理员（只读）|Administrator (read-only)|ผู้ดูแลระบบ (อ่านอย่างเดียว)
+现场账号|Field accounts|บัญชีภาคสนาม
+安装队员|Installation team member|สมาชิกทีมติดตั้ง
+外勤勘查员|Field surveyor|เจ้าหน้าที่สำรวจภาคสนาม
+查看和编辑全部业务数据，管理账号与权限。|View and edit all business records, and manage accounts and permissions.|ดูและแก้ไขข้อมูลทั้งหมด พร้อมจัดการบัญชีและสิทธิ์
+查看全部业务数据和报表，可导出，不可修改业务数据。|View and export all business records and reports with read-only access.|ดูและส่งออกข้อมูลและรายงานทั้งหมดด้วยสิทธิ์อ่านอย่างเดียว
+查看并更新本安装队的施工记录，处理本人负责的运维工单。|View and update your team's construction records and work on tickets assigned to you.|ดูและอัปเดตงานก่อสร้างของทีมตนเอง และดำเนินการใบงานที่ได้รับมอบหมาย
+录入和查看本人负责的勘查，可编辑尚未开工的勘查，其中包括证件和房屋照片。|Log and view surveys assigned to you. Edit survey documents and household photos before construction starts.|บันทึกและดูงานสำรวจที่ได้รับมอบหมาย แก้ไขเอกสารและรูปบ้านได้ก่อนเริ่มก่อสร้าง
+我的账号|My account|บัญชีของฉัน
+我的勘查|My surveys|งานสำรวจของฉัน
+查看和补充指派给你的住户勘查资料。|Review and complete the household surveys assigned to you.|ตรวจสอบและกรอกข้อมูลงานสำรวจครัวเรือนที่ได้รับมอบหมาย
+搜索住户或站点|Search households or sites|ค้นหาครัวเรือนหรือไซต์
+暂无匹配的勘查记录|No matching surveys|ไม่พบงานสำรวจที่ตรงกัน
+勘查记录未找到|Survey not found|ไม่พบงานสำรวจ
+仅下发勘查任务|Assign survey only|มอบหมายงานสำรวจเท่านั้น
+下发勘查|Assign survey|มอบหมายงานสำรวจ
+勘查负责人|Assigned surveyor|ผู้รับผิดชอบงานสำรวจ
+未指派|Unassigned|ยังไม่มอบหมาย
+待勘查|Awaiting survey|รอสำรวจ
+可编辑|Editable|แก้ไขได้
+已锁定|Locked|ล็อกแล้ว
+施工已开始，勘查资料已锁定。|Construction has started. The survey is locked.|เริ่มก่อสร้างแล้ว ข้อมูลสำรวจจึงถูกล็อก
+勘查资料照片|Survey photos and documents|รูปถ่ายและเอกสารงานสำรวจ
+尚未上传照片|No photos uploaded yet|ยังไม่ได้อัปโหลดรูปถ่าย
+请填写站点、区域并选择勘查负责人。|Enter the site and area, and select a surveyor.|ระบุไซต์และพื้นที่ แล้วเลือกผู้รับผิดชอบงานสำรวจ
+请选择启用的外勤勘查账号。|Select an active surveyor account.|เลือกบัญชีเจ้าหน้าที่สำรวจที่เปิดใช้งาน
+当前角色没有这项操作权限。|Your role does not allow this action.|บทบาทของคุณไม่มีสิทธิ์ดำเนินการนี้
+只能编辑本人负责且尚未开工的勘查。|You can edit surveys assigned to you before construction starts.|คุณแก้ไขได้เฉพาะงานสำรวจที่ได้รับมอบหมายก่อนเริ่มก่อสร้าง
+只能更新本安装队的施工进度。|You can only update construction progress for your own team.|คุณอัปเดตความคืบหน้าได้เฉพาะงานของทีมตนเอง
+请先完成勘查，再开始施工。|Complete the survey before starting construction.|โปรดสำรวจให้เสร็จก่อนเริ่มก่อสร้าง
+请选择有运维作业权限的启用账号。|Select an active account with field work permissions.|เลือกบัญชีที่เปิดใช้งานและมีสิทธิ์ทำงานภาคสนาม
 # Modern SaaS UI additions
 总装机 {0} kWp|Total {0} kWp|รวม {0} kWp
 其中 {0} 项逾期|{0} overdue|เกินกำหนด {0} รายการ

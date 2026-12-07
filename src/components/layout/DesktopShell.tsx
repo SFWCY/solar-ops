@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { locales, useI18n } from "@/i18n";
 import { buildHashUrl, getMobileEntry, useRouter, type PageName } from "@/router/hash-router";
+import { canViewPage, homePage, roleLabels } from "@/lib/access";
 import { isOpenTicket } from "@/lib/geo";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
@@ -126,6 +127,12 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
     logout,
   } = useOps();
 
+  const role = currentUser?.role;
+  const home = homePage(role, false);
+  const allowedGroups = navGroups.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => canViewPage(role, item.id)),
+  })).filter((group) => group.items.length);
   const activeNav = routeToNav(page);
   const openTicketsCount = db.tickets.filter(isOpenTicket).length;
   const mobileEntry = getMobileEntry(accountName);
@@ -155,10 +162,10 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
         className="no-print sticky top-0 hidden h-dvh flex-col border-r border-slate-200/90 bg-white px-3 py-4 md:flex"
       >
         <a
-          href="#/overview"
+          href={buildHashUrl(home)}
           onClick={(e) => {
             e.preventDefault();
-            navigate("overview");
+            navigate(home);
           }}
           className="mb-5 flex items-center gap-2.5 px-2 py-1 text-slate-900 no-underline hover:opacity-90"
         >
@@ -172,7 +179,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
         </a>
 
         <div className="thin-scroll flex-1 space-y-5 overflow-y-auto pr-0.5">
-          {navGroups.map((group) => (
+          {allowedGroups.map((group) => (
             <nav key={group.heading} aria-label={t(group.heading)} className="space-y-0.5">
               <div className="px-2.5 pb-1 text-[11px] font-medium uppercase tracking-wider text-slate-400">
                 {t(group.heading)}
@@ -213,7 +220,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                           isActive ? "text-emerald-600" : "text-slate-400 group-hover:text-slate-600"
                         )}
                       />
-                      <span className="truncate">{t(item.label)}</span>
+                      <span className="truncate">{t(item.id === "users" && role && role !== "admin" ? "我的账号" : item.id === "build" && role === "surveyor" ? "我的勘查" : item.label)}</span>
                     </span>
                     {badgeCount !== null && (
                       <span
@@ -237,7 +244,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
         </div>
 
         <div className="mt-3 space-y-1 border-t border-slate-100 pt-3">
-          <a
+          {canViewPage(role, "prd") && <a
             href={buildHashUrl("prd")}
             onClick={(e) => {
               e.preventDefault();
@@ -258,7 +265,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
               className={cn("h-4 w-4 shrink-0", activeNav === "prd" ? "text-emerald-600" : "text-slate-400")}
             />
             <span className="truncate">{t("产品需求文档")}</span>
-          </a>
+          </a>}
 
           <button
             type="button"
@@ -476,10 +483,11 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                     <div className="text-[13px] font-semibold text-slate-900">
                       {currentUser?.displayName || accountName}
                     </div>
+                    {role && <div className="mt-0.5 text-xs text-slate-500">{t(roleLabels[role])}</div>}
                   </div>
                   <DropdownMenuItem onSelect={() => navigate("users")}>
                     <Users className="h-4 w-4 text-slate-400" />
-                    {t("账号管理")}
+                    {t(role === "admin" ? "账号管理" : "我的账号")}
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setModal({ type: "change-password" })}>
                     <KeyRound className="h-4 w-4 text-slate-400" />
@@ -508,7 +516,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
       {/* Narrow-screen bottom navigation */}
       <nav
         aria-label={t("移动导航")}
-        className="no-print fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white/95 px-1 pb-[max(4px,env(safe-area-inset-bottom))] pt-1 backdrop-blur md:hidden"
+        className="no-print fixed inset-x-0 bottom-0 z-40 flex border-t border-slate-200 bg-white/95 px-1 pb-[max(4px,env(safe-area-inset-bottom))] pt-1 backdrop-blur md:hidden"
       >
         {(
           [
@@ -516,8 +524,9 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
             ["tickets", "工单", ClipboardList],
             ["map", "地图", MapIcon],
             ["sites", "站点", Sun],
+            ...(role === "surveyor" ? [["build", "我的勘查", HardHat]] : []),
           ] as [PageName, string, React.FC<{ className?: string }>][]
-        ).map(([id, label, Icon]) => {
+        ).filter(([id]) => canViewPage(role, id)).map(([id, label, Icon]) => {
           const active = activeNav === id;
           return (
             <a
@@ -528,7 +537,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                 navigate(id);
               }}
               className={cn(
-                "flex flex-col items-center justify-center gap-0.5 rounded-md py-1.5 text-[11px] font-medium",
+                "flex flex-1 flex-col items-center justify-center gap-0.5 rounded-md py-1.5 text-[11px] font-medium",
                 active ? "bg-emerald-50 text-emerald-700" : "text-slate-500"
               )}
             >
@@ -540,7 +549,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
         <button
           type="button"
           onClick={() => setModal({ type: "more-menu" })}
-          className="flex flex-col items-center justify-center gap-0.5 rounded-md py-1.5 text-[11px] font-medium text-slate-500"
+          className="flex flex-1 flex-col items-center justify-center gap-0.5 rounded-md py-1.5 text-[11px] font-medium text-slate-500"
         >
           <Menu className="h-4 w-4" />
           <span>{t("更多")}</span>

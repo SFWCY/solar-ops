@@ -35,7 +35,7 @@ import {
 export const TicketDetailPage: React.FC = () => {
   const { params, phonePage, navigate } = useRouter();
   const { t } = useI18n();
-  const { db, tech, resolvePersonName, getTicket, getSite, getDraft, setModal, transitionTicket } = useOps();
+  const { db, tech, isAdmin, canRecordFieldWork, resolvePersonName, getTicket, getSite, getDraft, setModal, transitionTicket } = useOps();
 
   const ticket = getTicket(params.id);
   if (!ticket) {
@@ -70,10 +70,10 @@ export const TicketDetailPage: React.FC = () => {
   const currentStepIdx = stages.findIndex((st) => st.key === state);
 
   const primaryAction = () => {
-    if (ticket.offline) return null;
+    if (!canRecordFieldWork || ticket.offline) return null;
     switch (ticket.status) {
       case "new":
-        return (
+        return !isAdmin ? null : (
           <Button
             variant="primary"
             onClick={() => setModal({ type: "assign", ticketIds: [ticket.id] })}
@@ -97,7 +97,7 @@ export const TicketDetailPage: React.FC = () => {
           </Button>
         );
       case "review":
-        return phonePage ? null : (
+        return phonePage || !isAdmin ? null : (
           <Button
             variant="primary"
             onClick={() => setModal({ type: "review-ticket", ticketId: ticket.id })}
@@ -123,10 +123,7 @@ export const TicketDetailPage: React.FC = () => {
     }
   };
 
-  const hasSecondary =
-    ["assigned", "paused", "working", "review"].includes(ticket.status) ||
-    isOpenTicket(ticket) ||
-    !isOpenTicket(ticket);
+  const hasSecondary = isAdmin || (canRecordFieldWork && ["assigned", "working"].includes(ticket.status));
 
   return (
     <div className="space-y-4">
@@ -160,7 +157,7 @@ export const TicketDetailPage: React.FC = () => {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  {["assigned", "paused", "working"].includes(ticket.status) && (
+                  {isAdmin && ["assigned", "paused", "working"].includes(ticket.status) && (
                     <DropdownMenuItem
                       onSelect={() => setModal({ type: "assign", ticketIds: [ticket.id] })}
                     >
@@ -168,7 +165,7 @@ export const TicketDetailPage: React.FC = () => {
                       {t("转派 / 改期")}
                     </DropdownMenuItem>
                   )}
-                  {ticket.status === "review" && (
+                  {isAdmin && ticket.status === "review" && (
                     <DropdownMenuItem
                       onSelect={() =>
                         setModal({ type: "reason", ticketId: ticket.id, target: "working" })
@@ -188,7 +185,7 @@ export const TicketDetailPage: React.FC = () => {
                       {t("暂缓")}
                     </DropdownMenuItem>
                   )}
-                  {isOpenTicket(ticket) && ticket.status !== "review" && (
+                  {isAdmin && isOpenTicket(ticket) && ticket.status !== "review" && (
                     <DropdownMenuItem
                       danger
                       onSelect={() =>
@@ -199,7 +196,7 @@ export const TicketDetailPage: React.FC = () => {
                       {t("取消工单")}
                     </DropdownMenuItem>
                   )}
-                  {!isOpenTicket(ticket) && (
+                  {isAdmin && !isOpenTicket(ticket) && (
                     <DropdownMenuItem
                       onSelect={() =>
                         setModal({
@@ -332,7 +329,7 @@ export const TicketDetailPage: React.FC = () => {
             <CardHeader
               title={t("现场记录")}
               actions={
-                ticket.notes &&
+                isAdmin && ticket.notes &&
                 ticket.checks.length > 0 && (
                   <Button
                     variant="secondary"

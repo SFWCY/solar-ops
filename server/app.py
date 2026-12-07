@@ -174,16 +174,27 @@ def require_api_admin():
     return user, None
 
 
-def run_write_tx(handler, admin_only: bool = False):
-    user, err = require_api_admin() if admin_only else require_api_user()
+def run_write_tx(handler, roles=("admin",)):
+    user, err = require_api_user()
     if err:
         return err
+    if user["role"] not in roles:
+        return jsonify({"error": "forbidden", "message": "当前角色没有这项操作权限。"}), 403
     if not verify_api_csrf():
         return jsonify({"error": "csrf_failed"}), 403
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "invalid_payload"}), 400
     conn = db_conn()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        user = current_user_record()
+        if not user:
+            raise ApiError(401, "unauthorized")
+        if user["role"] not in roles:
+            raise ApiError(403, "forbidden", "当前角色没有这项操作权限。")
         result, status = handler(conn, user, body)
         conn.execute("COMMIT")
         return jsonify(result), status
@@ -309,21 +320,142 @@ def logout():
     return redirect(url_for("login", **arguments), 303)
 
 
+OFFICE_ROLES = {"admin", "dispatcher"}
+ID_DOC_FIELDS = {"idCopy", "householdCopy"}
+
+
+def ticket_owners(conn, user):
+    """Resolve a legacy display name only when it cannot identify another account."""
+    username = user["username"]
+    name = user["displayName"]
+    rows = conn.execute(
+        """
+        SELECT username FROM users
+        WHERE LOWER(username)=LOWER(?)
+           OR LOWER(COALESCE(NULLIF(TRIM(display_name), ''), username))=LOWER(?)
+        """,
+        (name, name),
+    ).fetchall()
+    ambiguous = conn.execute(
+        "SELECT 1 FROM ambiguous_legacy_names WHERE LOWER(legacy_name)=LOWER(?)", (name,)
+    ).fetchone()
+    return {username, name} if len(rows) == 1 and not ambiguous else {username}
+
+
+def same_team(user, team):
+    return bool(user["team"]) and user["team"] == team
+
+
+def scope_workspace(conn, user, payload):
+    if user["role"] in OFFICE_ROLES:
+        return payload
+
+    if user["role"] == "field":
+        owners = ticket_owners(conn, user)
+        tickets = [ticket for ticket in payload["tickets"] if ticket["owner"] in owners]
+        jobs = [job for job in payload["construction"] if same_team(user, job["team"])]
+        for job in jobs:
+            job.pop("surveyor", None)
+            survey = job["survey"]
+            for key in ID_DOC_FIELDS:
+                survey.get("docs", {}).pop(key, None)
+                survey.get("docPhotos", {}).pop(key, None)
+    else:
+        tickets = []
+        jobs = [
+            {
+                "siteId": job["siteId"], "surveyor": user["username"], "stage": 0, "team": "",
+                "installDate": "", "kitId": "", "survey": job["survey"], "entries": [], "handoff": None,
+                "surveyLocked": bool(job["stage"] > 0 or job["handoff"]),
+            }
+            for job in payload["construction"] if job["surveyor"] == user["username"]
+        ]
+    site_ids = {record["siteId"] for record in tickets + jobs}
+    sites = [site for site in payload["sites"] if site["id"] in site_ids]
+    if user["role"] == "surveyor":
+        visible_fields = {"id", "name", "contact", "region", "address", "access", "lat", "lng"}
+        sites = [{**{key: site[key] for key in visible_fields}, "equipment": []} for site in sites]
+    return {
+        "sites": sites, "construction": jobs, "tickets": tickets, "plans": [], "templates": [],
+        "parts": [], "replacements": [], "skus": [], "stockMoves": [],
+    }
+
+
+def scoped_photo_access(conn, user, photo_id, meta):
+    if user["role"] in OFFICE_ROLES:
+        return True
+    if meta["scope"] == "id_doc" and user["role"] == "field":
+        return False
+
+    referenced = False
+    for job in conn.execute(
+        """SELECT surveyor_username, team, survey_doc_photos_json FROM construction_jobs
+        WHERE INSTR(survey_doc_photos_json, ?) > 0""", (photo_id,)
+    ):
+        doc_photos = json.loads(job["survey_doc_photos_json"])
+        if photo_id not in store._extract_photo_ids_from_value(doc_photos):
+            continue
+        referenced = True
+        if user["role"] == "surveyor" and job["surveyor_username"] == user["username"]:
+            return True
+        if user["role"] == "field" and same_team(user, job["team"]):
+            if photo_id in store._extract_photo_ids_from_value(
+                [value for key, value in doc_photos.items() if key not in ID_DOC_FIELDS]
+            ):
+                return True
+
+    for entry in conn.execute(
+        """SELECT j.team, e.photos_json, e.evidence_photos_json FROM construction_stage_entries e
+        JOIN construction_jobs j ON j.site_id=e.site_id
+        WHERE INSTR(e.photos_json, ?) > 0 OR INSTR(e.evidence_photos_json, ?) > 0""",
+        (photo_id, photo_id),
+    ):
+        if photo_id in store._extract_photo_ids_from_value(
+            [json.loads(entry["photos_json"]), json.loads(entry["evidence_photos_json"])]
+        ):
+            referenced = True
+            if user["role"] == "field" and same_team(user, entry["team"]):
+                return True
+
+    owners = ticket_owners(conn, user) if user["role"] == "field" else set()
+    for ticket in conn.execute("SELECT owner, photos_json FROM tickets WHERE INSTR(photos_json, ?) > 0", (photo_id,)):
+        if photo_id in store._extract_photo_ids_from_value(json.loads(ticket["photos_json"])):
+            referenced = True
+            if ticket["owner"] in owners:
+                return True
+
+    # Unattached uploads can be previewed by the person completing the form.
+    return not referenced and meta["uploaded_by"] == user["username"]
+
+
+def validate_photo_additions(conn, user, photo_ids, scope=None):
+    error = store.check_photo_refs(conn, photo_ids, required_scope=scope)
+    if error:
+        raise ApiError(error[0], error[1]["error"], error[1]["message"], error[1])
+    if user["role"] == "admin":
+        return
+    for photo_id in photo_ids:
+        meta = conn.execute("SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)).fetchone()
+        if (meta["scope"] != (scope or "field") or meta["uploaded_by"] != user["username"]
+                or not scoped_photo_access(conn, user, photo_id, meta)):
+            raise ApiError(403, "forbidden_photo", "无权将该照片附到此记录。")
+
+
 # ---- Workspace Snapshot Read / First-Boot Seed / Reset ----
 
 
 @app.get(PREFIX + "api/state")
 def get_state():
-    _user, err = require_api_user()
-    if err:
-        return err
     conn = db_conn()
     conn.execute("BEGIN DEFERRED")
     try:
+        user, err = require_api_user()
+        if err:
+            return err
         initialized, revision = store.get_meta_status(conn)
         if not initialized:
             return jsonify({"initialized": False, "revision": revision, "db": None})
-        payload = store.load_full_workspace(conn)
+        payload = scope_workspace(conn, user, store.load_full_workspace(conn))
         return jsonify({"initialized": True, "revision": revision, "db": payload})
     finally:
         if conn.in_transaction:
@@ -371,7 +503,7 @@ def reset_state():
             "revision": next_rev,
         }, 200
 
-    return run_write_tx(_handle, admin_only=True)
+    return run_write_tx(_handle)
 
 
 # ---- Compressed-Only Photo APIs ----
@@ -414,7 +546,10 @@ def upload_photo():
 
     scope = request.args.get("scope", "field").strip()
     if scope not in store.PHOTO_SCOPES:
-        scope = "field"
+        return jsonify({"error": "invalid_photo_scope"}), 400
+    allowed_roles = {"admin", "surveyor"} if scope == "id_doc" else {"admin", "surveyor", "field"}
+    if user["role"] not in allowed_roles:
+        return jsonify({"error": "forbidden", "message": "当前角色无权上传此类照片。"}), 403
 
     if "file" in request.files:
         raw = request.files["file"].read(MAX_PHOTO_BYTES + 1)
@@ -439,14 +574,20 @@ def upload_photo():
     photo_id = secrets.token_hex(12)
     target = UPLOAD_DIR / f"{photo_id}.jpg"
     tmp_path = UPLOAD_DIR / f".tmp-{photo_id}-{secrets.token_hex(4)}"
-    with open(tmp_path, "wb") as handle:
-        handle.write(raw)
-    os.replace(tmp_path, target)
-
     now_ts = int(time.time())
     conn = db_conn()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        user, err = require_api_user()
+        if err:
+            conn.execute("ROLLBACK")
+            return err
+        if user["role"] not in allowed_roles:
+            conn.execute("ROLLBACK")
+            return jsonify({"error": "forbidden", "message": "当前角色无权上传此类照片。"}), 403
+        with open(tmp_path, "wb") as handle:
+            handle.write(raw)
+        os.replace(tmp_path, target)
         conn.execute(
             "INSERT INTO photos (photo_id, scope, uploaded_by, bytes, created_at) VALUES (?, ?, ?, ?, ?)",
             (photo_id, scope, user["username"], len(raw), now_ts),
@@ -469,34 +610,30 @@ def upload_photo():
 
 @app.get(PREFIX + "api/photos/<photo_id>.jpg")
 def serve_photo(photo_id):
-    user, err = require_api_user()
-    if err:
-        return err
     if not PHOTO_ID_PATTERN.fullmatch(photo_id):
         abort(404)
 
     conn = db_conn()
-    meta = conn.execute("SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)).fetchone()
-    if meta is None:
-        return jsonify({"error": "unclassified_photo", "message": "照片未完成安全分类登记，禁止访问。"}), 403
-    scope = meta["scope"]
-    if scope == "id_doc":
-        if user["role"] not in {"admin", "dispatcher"} and meta["uploaded_by"] != user["username"]:
-            return jsonify({"error": "forbidden_doc", "message": "无权查看证件附件。"}), 403
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(
-                "INSERT INTO photo_access_log (photo_id, username, accessed_at) VALUES (?, ?, ?)",
-                (photo_id, user["username"], int(time.time())),
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+    conn.execute("BEGIN DEFERRED")
+    try:
+        user, err = require_api_user()
+        if err:
+            return err
+        meta = conn.execute("SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)).fetchone()
+        if meta is None:
+            return jsonify({"error": "unclassified_photo", "message": "照片未完成安全分类登记，禁止访问。"}), 403
+        if not scoped_photo_access(conn, user, photo_id, meta):
+            return jsonify({"error": "forbidden_photo", "message": "无权查看该记录的附件。"}), 403
+    finally:
+        conn.execute("COMMIT")
 
-    resp = send_from_directory(UPLOAD_DIR, f"{photo_id}.jpg", mimetype="image/jpeg", conditional=True)
-    resp.headers["Cache-Control"] = "no-store, private" if scope == "id_doc" else "private, max-age=86400"
+    if meta["scope"] == "id_doc":
+        conn.execute(
+            "INSERT INTO photo_access_log (photo_id, username, accessed_at) VALUES (?, ?, ?)",
+            (photo_id, user["username"], int(time.time())),
+        )
+    resp = send_from_directory(UPLOAD_DIR, f"{photo_id}.jpg", mimetype="image/jpeg", conditional=False)
+    resp.headers["Cache-Control"] = "no-store, private"
     return resp
 
 
@@ -861,7 +998,7 @@ def create_part_usage():
 
 @app.post(PREFIX + "api/construction/survey")
 def save_construction_survey():
-    def _handle(conn, _user, body):
+    def _handle(conn, user, body):
         site_id = str(body.get("siteId") or "").strip()
         name = str(body.get("name") or "").strip()[:80]
         contact = str(body.get("contact") or "").strip()[:45]
@@ -877,18 +1014,6 @@ def save_construction_survey():
         docs = body.get("docs") if isinstance(body.get("docs"), dict) else {}
         doc_photos = body.get("docPhotos") if isinstance(body.get("docPhotos"), dict) else {}
 
-        if not name or not contact or not region or not meter:
-            raise ApiError(400, "invalid_survey", "请输入站点、区域、住户姓名和电表号。")
-        if not store.valid_date(date) or (install_date and not store.valid_date(install_date)):
-            raise ApiError(400, "invalid_date", "请填写有效日期。")
-        lat, lng = _validate_lat_lng(body.get("lat"), body.get("lng"))
-        if lat is None:
-            raise ApiError(400, "invalid_coords", "请填写有效的经纬度。")
-
-        id_doc_vals = [doc_photos.get("idCopy"), doc_photos.get("householdCopy")]
-        if store.has_inline_image(id_doc_vals):
-            raise ApiError(400, "inline_id_doc_forbidden", "身份证/户口本敏感证件照片必须通过受控附件接口上传。")
-
         existing_job = (
             conn.execute("SELECT * FROM construction_jobs WHERE site_id=?", (site_id,)).fetchone()
             if site_id
@@ -899,6 +1024,45 @@ def save_construction_survey():
         )
         if site_id and (not existing_job or not existing_site):
             raise ApiError(404, "not_found", "勘查建档记录不存在。")
+
+        surveyor = existing_job["surveyor_username"] if existing_job else ""
+        if user["role"] == "surveyor":
+            if existing_job and (surveyor != user["username"] or existing_job["stage"] > 0
+                                 or existing_job["handoff_date"]):
+                raise ApiError(403, "forbidden_survey", "只能编辑本人负责且尚未开工的勘查。")
+            surveyor = user["username"]
+            team = existing_job["team"] if existing_job else ""
+            install_date = existing_job["install_date"] if existing_job else ""
+            kit_id = existing_job["kit_id"] if existing_job else "house-6"
+        elif "surveyor" in body:
+            surveyor = str(body.get("surveyor") or "").strip()
+            if surveyor and surveyor != (existing_job["surveyor_username"] if existing_job else ""):
+                if not conn.execute(
+                    "SELECT 1 FROM users WHERE username=? AND active=1 AND role='surveyor'", (surveyor,)
+                ).fetchone():
+                    raise ApiError(400, "invalid_surveyor", "请选择启用的外勤勘查账号。")
+        assignment_only = user["role"] == "admin" and body.get("assignmentOnly") is True
+        if assignment_only:
+            if not surveyor or not name or not region:
+                raise ApiError(400, "invalid_survey_assignment", "请填写站点、区域并选择勘查负责人。")
+            if existing_job and (existing_job["survey_date"] or existing_job["stage"] > 0):
+                raise ApiError(409, "survey_already_completed", "已完成的勘查资料不能改回待勘查。")
+            date, meter, team, install_date = "", "", "", ""
+            lat, lng = None, None
+            docs, doc_photos = {}, {}
+        else:
+            if not name or not contact or not region or not meter:
+                raise ApiError(400, "invalid_survey", "请输入站点、区域、住户姓名和电表号。")
+            if not store.valid_date(date):
+                raise ApiError(400, "invalid_date", "请填写有效日期。")
+            lat, lng = _validate_lat_lng(body.get("lat"), body.get("lng"))
+            if lat is None:
+                raise ApiError(400, "invalid_coords", "请填写有效的经纬度。")
+
+        if store.has_inline_image([doc_photos.get(key) for key in ID_DOC_FIELDS]):
+            raise ApiError(400, "inline_id_doc_forbidden", "身份证/户口本敏感证件照片必须通过受控附件接口上传。")
+        if install_date and not store.valid_date(install_date):
+            raise ApiError(400, "invalid_date", "请填写有效日期。")
 
         existing_doc_photos = json.loads(existing_job["survey_doc_photos_json"] or "{}") if existing_job else {}
         existing_id_doc_pids = set()
@@ -917,13 +1081,9 @@ def save_construction_survey():
             if k not in ("idCopy", "householdCopy"):
                 new_other_pids.update(store._extract_photo_ids_from_value(v))
 
-        err_id = store.check_photo_refs(conn, new_id_doc_pids - existing_id_doc_pids, required_scope="id_doc")
-        if err_id:
-            raise ApiError(err_id[0], err_id[1]["error"], err_id[1]["message"], err_id[1])
+        validate_photo_additions(conn, user, new_id_doc_pids - existing_id_doc_pids, "id_doc")
         store.promote_id_doc_photos(conn, existing_id_doc_pids)
-        err_other = store.check_photo_refs(conn, new_other_pids - existing_other_pids)
-        if err_other:
-            raise ApiError(err_other[0], err_other[1]["error"], err_other[1]["message"], err_other[1])
+        validate_photo_additions(conn, user, new_other_pids - existing_other_pids)
 
         issued = bool(
             existing_job and conn.execute("SELECT 1 FROM stock_move_sites WHERE site_id=?", (site_id,)).fetchone()
@@ -955,7 +1115,7 @@ def save_construction_survey():
             conn.execute(
                 """
                 UPDATE construction_jobs
-                SET team=?, install_date=?, kit_id=?, survey_meter=?, survey_date=?,
+                SET team=?, install_date=?, kit_id=?, surveyor_username=?, survey_meter=?, survey_date=?,
                     survey_notes=?, survey_docs_json=?, survey_doc_photos_json=?
                 WHERE site_id=?
                 """,
@@ -963,6 +1123,7 @@ def save_construction_survey():
                     team,
                     install_date,
                     effective_kit_id,
+                    surveyor,
                     meter,
                     date,
                     notes,
@@ -997,10 +1158,10 @@ def save_construction_survey():
             conn.execute(
                 """
                 INSERT INTO construction_jobs (
-                    site_id, seq, stage, team, install_date, kit_id,
+                    site_id, seq, stage, team, install_date, kit_id, surveyor_username,
                     survey_meter, survey_date, survey_notes, survey_docs_json, survey_doc_photos_json,
                     handoff_date, handoff_owner
-                ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', '')
+                ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')
                 """,
                 (
                     saved_id,
@@ -1008,6 +1169,7 @@ def save_construction_survey():
                     team,
                     install_date,
                     effective_kit_id,
+                    surveyor,
                     meter,
                     date,
                     notes,
@@ -1018,17 +1180,21 @@ def save_construction_survey():
         rev = store.bump_revision(conn)
         return {"siteId": saved_id, "revision": rev}, 200 if existing_job else 201
 
-    return run_write_tx(_handle)
+    return run_write_tx(_handle, roles=("admin", "surveyor"))
 
 
 @app.put(PREFIX + "api/construction/<site_id>/stages/<int:stage_index>")
 def save_construction_stage(site_id, stage_index):
-    def _handle(conn, _user, body):
+    def _handle(conn, user, body):
         if not (0 <= stage_index <= 5):
             raise ApiError(400, "invalid_stage", "无效的施工阶段。")
         job = conn.execute("SELECT * FROM construction_jobs WHERE site_id=?", (site_id,)).fetchone()
         if not job:
             raise ApiError(404, "not_found", "施工档案不存在。")
+        if user["role"] == "field" and not same_team(user, job["team"]):
+            raise ApiError(403, "forbidden_team", "只能更新本安装队的施工进度。")
+        if stage_index > 0 and job["surveyor_username"] and not job["survey_date"]:
+            raise ApiError(409, "survey_pending", "请先完成勘查，再开始施工。")
         advance = stage_index > int(job["stage"])
         if advance and int(job["stage"]) != stage_index - 1:
             raise ApiError(409, "stage_conflict", "施工阶段已更新，请刷新后重试。")
@@ -1040,6 +1206,9 @@ def save_construction_stage(site_id, stage_index):
         evidence = body.get("evidence") if isinstance(body.get("evidence"), list) else []
         evidence_photos = body.get("evidencePhotos") if isinstance(body.get("evidencePhotos"), dict) else {}
         sample = bool(body.get("sample"))
+        if user["role"] == "field":
+            author = user["username"]
+            sample = False
         if not notes or not store.valid_date(date) or date > store.today_bangkok():
             raise ApiError(400, "invalid_stage_entry", "请填写说明和实际记录日期。")
 
@@ -1068,9 +1237,7 @@ def save_construction_stage(site_id, stage_index):
                 store._extract_photo_ids_from_value(json.loads(existing_entry["evidence_photos_json"] or "{}"))
             )
         new_pids = store._extract_photo_ids_from_value(photos) | store._extract_photo_ids_from_value(evidence_photos)
-        err_photos = store.check_photo_refs(conn, new_pids - old_pids)
-        if err_photos:
-            raise ApiError(err_photos[0], err_photos[1]["error"], err_photos[1]["message"], err_photos[1])
+        validate_photo_additions(conn, user, new_pids - old_pids)
 
         clean_ev_photos = {
             str(k): [str(p) for p in v if isinstance(p, str)]
@@ -1117,7 +1284,7 @@ def save_construction_stage(site_id, stage_index):
         rev = store.bump_revision(conn)
         return {"ok": True, "version": next_ver, "revision": rev}, 200
 
-    return run_write_tx(_handle)
+    return run_write_tx(_handle, roles=("admin", "field"))
 
 
 @app.post(PREFIX + "api/construction/<site_id>/handoff")
@@ -1179,6 +1346,12 @@ def _advance_plan_if_due(conn, ticket_row, today_str: str):
         conn.execute("UPDATE plans SET date=? WHERE id=?", (next_due, plan_id))
 
 
+def validate_work_assignee(conn, owner):
+    row = conn.execute("SELECT role, active FROM users WHERE username=?", (owner,)).fetchone()
+    if row and (not row["active"] or row["role"] not in {"admin", "field"}):
+        raise ApiError(400, "invalid_assignee", "请选择有运维作业权限的启用账号。")
+
+
 @app.post(PREFIX + "api/tickets")
 def create_ticket():
     def _handle(conn, _user, body):
@@ -1193,6 +1366,7 @@ def create_ticket():
         if not title or not description:
             raise ApiError(400, "invalid_ticket", "工单标题和作业描述不能为空。")
         owner = str(body.get("owner") or "").strip()
+        validate_work_assignee(conn, owner)
         tk_type = str(body.get("type") or "故障维修").strip()
         priority = str(body.get("priority") or "普通").strip()
         due = str(body.get("due") or store.today_bangkok()).strip()
@@ -1254,6 +1428,7 @@ def assign_tickets():
     def _handle(conn, _user, body):
         ticket_ids = body.get("ticketIds")
         owner = str(body.get("owner") or "").strip()
+        validate_work_assignee(conn, owner)
         due = str(body.get("due") or "").strip()
         notes = str(body.get("notes") or "").strip()[:500]
         if not isinstance(ticket_ids, list) or not ticket_ids or not owner or not store.valid_date(due):
@@ -1285,10 +1460,12 @@ def assign_tickets():
 
 @app.post(PREFIX + "api/tickets/<ticket_id>/transition")
 def transition_ticket(ticket_id):
-    def _handle(conn, _user, body):
+    def _handle(conn, user, body):
         tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
         if not tk:
             raise ApiError(404, "not_found", "工单不存在。")
+        if user["role"] == "field" and tk["owner"] not in ticket_owners(conn, user):
+            raise ApiError(403, "forbidden_ticket", "只能处理本人负责的工单。")
         target = str(body.get("target") or "").strip()
         reason = str(body.get("reason") or "").strip()[:500]
         if target not in store.VALID_TICKET_STATUSES:
@@ -1310,6 +1487,15 @@ def transition_ticket(ticket_id):
         allowed_targets = allowed_with_reason.get(tk["status"], set()) if reason else allowed_no_reason.get(tk["status"], set())
         if target not in allowed_targets:
             raise ApiError(409, "invalid_transition", "当前工单状态不支持该流转，请刷新后重试。")
+
+        if user["role"] == "field":
+            allowed_field = {
+                "assigned": {"working", "paused"},
+                "working": {"paused"},
+                "paused": {"working", "assigned"} if tk["resume_status"] == "assigned" else {"working"},
+            }
+            if target not in allowed_field.get(tk["status"], set()):
+                raise ApiError(403, "forbidden_transition", "现场账号只能开工、暂停或继续本人负责的工单。")
 
         status_was = tk["status"]
         resume_status = status_was if target == "paused" else tk["resume_status"]
@@ -1333,12 +1519,12 @@ def transition_ticket(ticket_id):
         rev = store.bump_revision(conn)
         return {"ok": True, "status": target, "revision": rev}, 200
 
-    return run_write_tx(_handle)
+    return run_write_tx(_handle, roles=("admin", "field"))
 
 
 @app.post(PREFIX + "api/tickets/<ticket_id>/work")
 def submit_ticket_work(ticket_id):
-    def _handle(conn, _user, body):
+    def _handle(conn, user, body):
         req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
         endpoint_key = f"ticket_work:{ticket_id}"
         ticket_uid = str(body.get("ticketUid") or "").strip()
@@ -1346,6 +1532,17 @@ def submit_ticket_work(ticket_id):
         photos = body.get("photos") if isinstance(body.get("photos"), list) else []
         results = body.get("results") if isinstance(body.get("results"), list) else []
         followup = bool(body.get("alertFollowup"))
+        tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not tk:
+            raise ApiError(404, "not_found", "工单不存在。")
+        if user["role"] == "field" and tk["owner"] not in ticket_owners(conn, user):
+            raise ApiError(403, "forbidden_ticket", "只能提交本人负责的工单。")
+        if not ticket_uid or ticket_uid != (tk["uid"] or ""):
+            raise ApiError(
+                409,
+                "ticket_mismatch",
+                "缺少有效工单唯一标识或原工单已失效，离线记录未写入新工单。",
+            )
         req_hash = store.hash_payload(
             {
                 "ticketUid": ticket_uid,
@@ -1366,15 +1563,6 @@ def submit_ticket_work(ticket_id):
                 )
             if cached:
                 return cached
-        tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
-        if not tk:
-            raise ApiError(404, "not_found", "工单不存在。")
-        if not ticket_uid or ticket_uid != (tk["uid"] or ""):
-            raise ApiError(
-                409,
-                "ticket_mismatch",
-                "缺少有效工单唯一标识或原工单已失效，离线记录未写入新工单。",
-            )
         if tk["status"] != "working":
             raise ApiError(409, "invalid_status", "当前工单状态已变化，请刷新后重试。")
         checks = json.loads(tk["checks_json"] or "[]")
@@ -1385,9 +1573,7 @@ def submit_ticket_work(ticket_id):
 
         old_pids = store._extract_photo_ids_from_value(json.loads(tk["photos_json"] or "[]"))
         new_pids = store._extract_photo_ids_from_value(photos)
-        err_photos = store.check_photo_refs(conn, new_pids - old_pids)
-        if err_photos:
-            raise ApiError(err_photos[0], err_photos[1]["error"], err_photos[1]["message"], err_photos[1])
+        validate_photo_additions(conn, user, new_pids - old_pids)
 
         target = "review" if tk["review"] else "done"
         today_str = store.today_bangkok()
@@ -1428,7 +1614,7 @@ def submit_ticket_work(ticket_id):
             store.save_idempotent_response(conn, req_key, endpoint_key, 200, resp, req_hash)
         return resp, 200
 
-    return run_write_tx(_handle)
+    return run_write_tx(_handle, roles=("admin", "field"))
 
 
 @app.post(PREFIX + "api/plans")
@@ -1444,6 +1630,7 @@ def create_plan():
         mode = str(body.get("mode") or "固定周期").strip()
         date = str(body.get("date") or store.today_bangkok()).strip()
         owner = str(body.get("owner") or "").strip()
+        validate_work_assignee(conn, owner)
         active = bool(body.get("active", True))
         try:
             cycle = int(body.get("cycle") or 90)
@@ -1890,12 +2077,12 @@ def change_my_password():
         )
         return {"ok": True}, 200
 
-    return run_write_tx(_handle)
+    return run_write_tx(_handle, roles=store.ROLES)
 
 
 @app.get(PREFIX + "api/staff")
 def list_staff():
-    _user, err = require_api_user()
+    user, err = require_api_user()
     if err:
         return err
     db = db_conn()
@@ -1903,6 +2090,17 @@ def list_staff():
         "SELECT username, display_name, role, team FROM users WHERE active=1 ORDER BY created_at ASC, username ASC"
     ).fetchall()
     amb_rows = db.execute("SELECT legacy_name FROM ambiguous_legacy_names ORDER BY legacy_name ASC").fetchall()
+    if user["role"] == "surveyor":
+        rows = [row for row in rows if row["username"] == user["username"]]
+    elif user["role"] == "field":
+        rows = [
+            row for row in rows
+            if row["username"] == user["username"]
+            or (user["team"] and row["role"] == "field" and row["team"] == user["team"])
+        ]
+    if user["role"] not in {"admin", "dispatcher"}:
+        visible_names = {row["display_name"] for row in rows}
+        amb_rows = [row for row in amb_rows if row["legacy_name"] in visible_names]
     return jsonify(
         {
             "staff": [
@@ -1930,6 +2128,12 @@ def list_users():
     return jsonify({"users": [_user_dict(row) for row in rows]})
 
 
+def refresh_workspace_access(conn):
+    initialized, _ = store.get_meta_status(conn)
+    if initialized:
+        store.bump_revision(conn)
+
+
 @app.post(PREFIX + "api/users")
 def create_user():
     def _handle(conn, _admin, body):
@@ -1946,6 +2150,8 @@ def create_user():
             raise ApiError(400, "invalid_role", "无效角色类型。")
         if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
             raise ApiError(409, "duplicate_user", "该账号已存在。")
+        if conn.execute("SELECT 1 FROM retired_usernames WHERE username=?", (username,)).fetchone():
+            raise ApiError(409, "retired_username", "该账号曾关联历史记录，请换一个用户名。")
         now_ts = int(time.time())
         conn.execute(
             "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
@@ -1977,9 +2183,10 @@ def create_user():
             "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
             (username,),
         ).fetchone()
+        refresh_workspace_access(conn)
         return {"user": _user_dict(row)}, 201
 
-    return run_write_tx(_handle, admin_only=True)
+    return run_write_tx(_handle)
 
 
 @app.patch(PREFIX + "api/users/<username>")
@@ -2051,8 +2258,6 @@ def update_user(username):
                 ):
                     cur = conn.execute(sql_stmt, (target_name, old_display))
                     migrated_count += cur.rowcount or 0
-                if migrated_count > 0:
-                    store.bump_revision(conn)
         elif conn.execute(
             "SELECT 1 FROM ambiguous_legacy_names WHERE LOWER(legacy_name)=LOWER(?)", (display_name,)
         ).fetchone():
@@ -2082,20 +2287,21 @@ def update_user(username):
                 (generate_password_hash(str(new_pw)), target_name),
             )
             conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
-        elif not active:
+        elif not active or role != existing["role"] or team != existing["team"]:
             conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
 
         updated = conn.execute(
             "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
             (target_name,),
         ).fetchone()
+        refresh_workspace_access(conn)
         return {
             "user": _user_dict(updated),
             "migratedRecords": migrated_count,
             "ambiguousLegacyName": ambiguous_legacy,
         }, 200
 
-    return run_write_tx(_handle, admin_only=True)
+    return run_write_tx(_handle)
 
 
 @app.delete(PREFIX + "api/users/<username>")
@@ -2104,7 +2310,7 @@ def delete_user(username):
         target_name = username.strip().lower()
         if target_name == admin["username"]:
             raise ApiError(400, "cannot_delete_self", "不能删除当前登录的管理员账号。")
-        existing = conn.execute("SELECT role, active FROM users WHERE username=?", (target_name,)).fetchone()
+        existing = conn.execute("SELECT role, active, display_name FROM users WHERE username=?", (target_name,)).fetchone()
         if not existing:
             raise ApiError(404, "not_found", "账号不存在。")
         if existing["role"] == "admin" and existing["active"] == 1:
@@ -2115,10 +2321,28 @@ def delete_user(username):
             if other_admins == 0:
                 raise ApiError(400, "last_admin", "系统至少需保留一位启用中的管理员。")
         conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
+        referenced = conn.execute(
+            """
+            SELECT 1 FROM tickets WHERE owner=?
+            UNION ALL SELECT 1 FROM construction_jobs WHERE surveyor_username=?
+            UNION ALL SELECT 1 FROM photos WHERE uploaded_by=?
+            LIMIT 1
+            """,
+            (target_name, target_name, target_name),
+        ).fetchone()
+        if referenced:
+            conn.execute("INSERT OR IGNORE INTO retired_usernames (username) VALUES (?)", (target_name,))
+        display_name = existing["display_name"] or target_name
+        if conn.execute("SELECT 1 FROM tickets WHERE LOWER(owner)=LOWER(?) LIMIT 1", (display_name,)).fetchone():
+            conn.execute(
+                "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                (display_name, int(time.time())),
+            )
         conn.execute("DELETE FROM users WHERE username=?", (target_name,))
+        refresh_workspace_access(conn)
         return {"ok": True}, 200
 
-    return run_write_tx(_handle, admin_only=True)
+    return run_write_tx(_handle)
 
 
 # ---- Static Delivery ----
@@ -2169,11 +2393,13 @@ def set_user(username, password, role="admin", display_name="", team=""):
     if not USER_PATTERN.fullmatch(username) or not 8 <= len(password) <= 256:
         raise SystemExit("Use a valid username and a password of 8 to 256 characters.")
     if role not in store.ROLES:
-        raise SystemExit("Role must be admin, dispatcher, or field.")
+        raise SystemExit("Role must be admin, dispatcher, field, or surveyor.")
     now_ts = int(time.time())
     with closing(store.connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if conn.execute("SELECT 1 FROM retired_usernames WHERE username=?", (username,)).fetchone():
+                raise SystemExit("This username is linked to former account records.")
             conn.execute(
                 """
                 INSERT INTO users (username, password_hash, display_name, role, team, active, created_at)

@@ -18,7 +18,7 @@ LEGACY_ACCOUNTS_DB = STATE / "accounts.sqlite3"
 LEGACY_STATE_DB = STATE / "app_state.sqlite3"
 UPLOAD_DIR = STATE / "uploads"
 
-ROLES = {"admin", "dispatcher", "field"}
+ROLES = {"admin", "dispatcher", "field", "surveyor"}
 PHOTO_SCOPES = {"field", "id_doc"}
 VALID_TICKET_STATUSES = {"new", "assigned", "working", "paused", "review", "done", "cancelled"}
 VALID_SITE_STATES = {"在管", "待移交", "暂停", "终止服务"}
@@ -438,8 +438,8 @@ def import_workspace_dict(conn: sqlite3.Connection, db_obj: dict):
             INSERT INTO construction_jobs (
                 site_id, seq, stage, team, install_date, kit_id,
                 survey_meter, survey_date, survey_notes, survey_docs_json, survey_doc_photos_json,
-                handoff_date, handoff_owner
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                handoff_date, handoff_owner, surveyor_username
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 site_id,
@@ -455,6 +455,7 @@ def import_workspace_dict(conn: sqlite3.Connection, db_obj: dict):
                 json.dumps(survey.get("docPhotos") or {}, ensure_ascii=False),
                 str(handoff.get("date") or ""),
                 str(handoff.get("owner") or ""),
+                str(job.get("surveyor") or ""),
             ),
         )
         for entry in job.get("entries") or []:
@@ -712,6 +713,7 @@ def load_full_workspace(conn: sqlite3.Connection) -> dict:
                 "siteId": cj["site_id"],
                 "stage": int(cj["stage"]),
                 "team": cj["team"],
+                "surveyor": cj["surveyor_username"],
                 "installDate": cj["install_date"],
                 "kitId": cj["kit_id"],
                 "survey": survey_obj,
@@ -913,6 +915,10 @@ def _create_schema(conn: sqlite3.Connection):
         CREATE TABLE IF NOT EXISTS ambiguous_legacy_names (
             legacy_name TEXT PRIMARY KEY,
             recorded_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS retired_usernames (
+            username TEXT PRIMARY KEY
         );
 
         CREATE TABLE IF NOT EXISTS photos (
@@ -1205,6 +1211,9 @@ def _migrate_legacy_databases_if_needed(conn: sqlite3.Connection, now_ts: int):
 
 
 def _ensure_schema_upgrades(conn: sqlite3.Connection, now_ts: int):
+    job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(construction_jobs)")}
+    if "surveyor_username" not in job_cols:
+        conn.execute("ALTER TABLE construction_jobs ADD COLUMN surveyor_username TEXT NOT NULL DEFAULT ''")
     tk_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
     if "uid" not in tk_cols:
         conn.execute("ALTER TABLE tickets ADD COLUMN uid TEXT NOT NULL DEFAULT ''")

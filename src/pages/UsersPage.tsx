@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { KeyRound, Plus, RefreshCw, Shield, Trash2, UserCheck, UserCog, Users } from "lucide-react";
 import { thailand } from "@/data/seed";
+import { roleDescriptions, roleLabels } from "@/lib/access";
 import { useI18n } from "@/i18n";
 import { apiFetch, useOps } from "@/store/ops-store";
 import type { BadgeTone, PlatformUser } from "@/types/ops";
@@ -9,19 +10,14 @@ import { Button } from "@/components/ui/Button";
 import { Card, PageHeader } from "@/components/ui/Card";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { Dialog } from "@/components/ui/Dialog";
-import { Callout, EmptyState } from "@/components/ui/Feedback";
+import { EmptyState } from "@/components/ui/Feedback";
 import { FieldLabel, Input, SearchInput } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
-
-const roleLabels: Record<PlatformUser["role"], string> = {
-  admin: "管理员",
-  dispatcher: "调度员",
-  field: "现场工程",
-};
 
 const roleTones: Record<PlatformUser["role"], BadgeTone> = {
   admin: "emerald",
   dispatcher: "sky",
+  surveyor: "teal",
   field: "amber",
 };
 
@@ -29,6 +25,7 @@ export const UsersPage: React.FC = () => {
   const { lang, t, fmt } = useI18n();
   const { currentUser, availableTeams, reloadStaff, refreshFromServer, setModal, showToast } = useOps();
 
+  const roleOptions = (Object.keys(roleLabels) as PlatformUser["role"][]).map((value) => ({ value, label: t(roleLabels[value]) }));
   const isAdmin = currentUser?.role === "admin";
   const [users, setUsers] = useState<PlatformUser[]>([]);
   const [loading, setLoading] = useState(true);
@@ -225,15 +222,15 @@ export const UsersPage: React.FC = () => {
   const kpis = [
     { label: "平台账号总数", value: fmt(users.length), icon: Users },
     { label: "启用中", value: fmt(users.filter((u) => u.active).length), icon: UserCheck },
-    { label: "管理员", value: fmt(users.filter((u) => u.role === "admin").length), icon: Shield },
-    { label: "现场工程账号", value: fmt(users.filter((u) => u.role === "field").length), icon: UserCog },
+    { label: "高级管理员", value: fmt(users.filter((u) => u.role === "admin").length), icon: Shield },
+    { label: "现场账号", value: fmt(users.filter((u) => u.role === "field" || u.role === "surveyor").length), icon: UserCog },
   ];
 
   return (
     <div className="space-y-4">
       <PageHeader
-        title={t("账号管理")}
-        subtitle={t("管理平台登录账号、角色权限与安装大队归属。")}
+        title={t(isAdmin ? "账号管理" : "我的账号")}
+        subtitle={isAdmin ? t("管理平台登录账号、角色权限与安装大队归属。") : undefined}
         actions={
           <>
             <Button variant="secondary" onClick={() => setModal({ type: "change-password" })}>
@@ -256,10 +253,15 @@ export const UsersPage: React.FC = () => {
         }
       />
 
-      {!isAdmin && (
-        <Callout>
-          {t("当前账号为普通成员权限，仅可查看本人信息并修改登录密码。")}
-        </Callout>
+      {!isAdmin && currentUser && (
+        <Card className="space-y-2 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong>{currentUser.displayName}</strong>
+            <Badge tone={roleTones[currentUser.role]}>{t(roleLabels[currentUser.role])}</Badge>
+            {currentUser.team && <span className="text-sm text-slate-500">{currentUser.team}</span>}
+          </div>
+          <p className="text-sm text-slate-600">{t(roleDescriptions[currentUser.role])}</p>
+        </Card>
       )}
 
       {isAdmin && (
@@ -301,9 +303,8 @@ export const UsersPage: React.FC = () => {
             ariaLabel={t("角色筛选")}
             options={[
               { value: "", label: t("全部角色") },
-              { value: "admin", label: t("管理员") },
-              { value: "dispatcher", label: t("调度员") },
-              { value: "field", label: t("现场工程") },
+
+              ...roleOptions,
             ]}
           />
           <Button variant="ghost" size="sm" onClick={() => void loadUsers()}>
@@ -425,12 +426,10 @@ export const UsersPage: React.FC = () => {
                 value={newRole}
                 onValueChange={(v) => setNewRole(v as PlatformUser["role"])}
                 triggerClassName="w-full"
-                options={[
-                  { value: "field", label: t("现场工程") },
-                  { value: "dispatcher", label: t("调度员") },
-                  { value: "admin", label: t("管理员") },
-                ]}
+                ariaLabel={t("角色")}
+                options={roleOptions}
               />
+              <p className="mt-1 text-xs text-slate-500">{t(roleDescriptions[newRole])}</p>
             </FieldLabel>
             <FieldLabel label={t("所属安装大队")}>
               <Input
@@ -486,12 +485,10 @@ export const UsersPage: React.FC = () => {
                 value={editRole}
                 onValueChange={(v) => setEditRole(v as PlatformUser["role"])}
                 triggerClassName="w-full"
-                options={[
-                  { value: "field", label: t("现场工程") },
-                  { value: "dispatcher", label: t("调度员") },
-                  { value: "admin", label: t("管理员") },
-                ]}
+                ariaLabel={t("角色")}
+                options={roleOptions}
               />
+              <p className="mt-1 text-xs text-slate-500">{t(roleDescriptions[editRole])}</p>
             </FieldLabel>
             <FieldLabel label={t("所属安装大队")}>
               <Input

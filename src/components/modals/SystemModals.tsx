@@ -19,6 +19,7 @@ import {
   Warehouse,
 } from "lucide-react";
 import { locales, useI18n } from "@/i18n";
+import { canViewPage } from "@/lib/access";
 import { phoneRoutes, useRouter, type PageName } from "@/router/hash-router";
 import { apiFetch, useOps } from "@/store/ops-store";
 import type { Language } from "@/types/ops";
@@ -374,12 +375,12 @@ const allMenuLinks: { id: PageName; label: string; icon: React.FC<{ className?: 
 ];
 
 export const MoreMenuModal: React.FC = () => {
-  const { modal, closeModal, setModal, accountName, logout } = useOps();
+  const { modal, closeModal, setModal, accountName, logout, currentUser } = useOps();
   const { t, lang, setLang } = useI18n();
   const { phonePage, navigate } = useRouter();
   const open = modal.type === "more-menu";
 
-  const links = allMenuLinks.filter((item) => !phonePage || phoneRoutes.has(item.id));
+  const links = allMenuLinks.filter((item) => canViewPage(currentUser?.role, item.id) && (!phonePage || phoneRoutes.has(item.id)));
 
   return (
     <Dialog open={open} onOpenChange={(v) => !v && closeModal()} title={t("全部功能")} maxWidthClass="max-w-md">
@@ -405,7 +406,7 @@ export const MoreMenuModal: React.FC = () => {
               }}
             >
               <Icon className="h-4 w-4 text-slate-500" />
-              <span className="truncate">{t(label)}</span>
+              <span className="truncate">{t(id === "users" && currentUser?.role !== "admin" ? "我的账号" : label)}</span>
             </Button>
           ))}
         </div>

@@ -45,7 +45,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const OverviewPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt, visitDate } = useI18n();
-  const { db, reminders, stockAlerts, resolvePersonName, setModal, transitionTicket } = useOps();
+  const { db, isAdmin, reminders, stockAlerts, resolvePersonName, setModal, transitionTicket } = useOps();
 
   const queueKey = params.queue || "";
   const workId = params.work || "";
@@ -128,6 +128,7 @@ export const OverviewPage: React.FC = () => {
   const previewMapItems = useMemo(() => computeMapItems(db, {}), [db]);
 
   const renderPrimaryAction = (ticket: Ticket) => {
+    if (!isAdmin) return null;
     if (ticket.offline) return null;
     switch (ticket.status) {
       case "new":
@@ -279,10 +280,10 @@ export const OverviewPage: React.FC = () => {
               <MapIcon className="h-4 w-4 text-slate-500" />
               {t("地图调度")}
             </Button>
-            <Button variant="primary" onClick={() => setModal({ type: "ticket-form" })}>
+            {isAdmin && <Button variant="primary" onClick={() => setModal({ type: "ticket-form" })}>
               <Plus className="h-4 w-4" />
               {t("新建工单")}
-            </Button>
+            </Button>}
           </>
         }
         className="mb-1"

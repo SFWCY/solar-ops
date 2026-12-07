@@ -17,7 +17,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const WarehousePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { lang, t, fmt } = useI18n();
-  const { db, stockBalance, stockAlerts, availableTeams, resolvePersonName, getSite, setModal, showToast } = useOps();
+  const { db, isAdmin, stockBalance, stockAlerts, availableTeams, resolvePersonName, getSite, setModal, showToast } = useOps();
   const [importOpen, setImportOpen] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
 
@@ -139,20 +139,20 @@ export const WarehousePage: React.FC = () => {
               <Download className="h-4 w-4" />
               {t(exporting ? "正在导出…" : "导出 Excel")}
             </Button>
-            <Button variant="secondary" onClick={() => setImportOpen(true)}>
+            {isAdmin && <Button variant="secondary" onClick={() => setImportOpen(true)}>
               <Upload className="h-4 w-4" />
               {t("导入进货")}
-            </Button>
-            {tab === "stock" && (
+            </Button>}
+            {isAdmin && tab === "stock" && (
               <Button variant="secondary" onClick={() => setModal({ type: "sku-form" })}>
                 <Plus className="h-4 w-4" />
                 {t("新增物料型号")}
               </Button>
             )}
-            <Button variant="primary" onClick={() => setModal({ type: "stock-receive" })}>
+            {isAdmin && <Button variant="primary" onClick={() => setModal({ type: "stock-receive" })}>
               <PackagePlus className="h-4 w-4" />
               {t("登记进货")}
-            </Button>
+            </Button>}
           </>
         }
       />
@@ -273,7 +273,7 @@ export const WarehousePage: React.FC = () => {
               <CardHeader
                 title={t("当日安装住户")}
                 actions={
-                  pendingJobs.length > 0 && (
+                  isAdmin && pendingJobs.length > 0 && (
                     <Button
                       variant="primary"
                       size="sm"
@@ -407,7 +407,7 @@ export const WarehousePage: React.FC = () => {
                           <Badge tone={low ? "rose" : "emerald"}>{t(low ? "需补货" : "充足")}</Badge>
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <div className="inline-flex gap-1.5">
+                          {isAdmin && <div className="inline-flex gap-1.5">
                             <Button
                               variant="secondary"
                               size="sm"
@@ -422,7 +422,7 @@ export const WarehousePage: React.FC = () => {
                             >
                               {t("入库")}
                             </Button>
-                          </div>
+                          </div>}
                         </td>
                       </tr>
                     );

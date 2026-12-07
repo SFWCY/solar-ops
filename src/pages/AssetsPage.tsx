@@ -13,7 +13,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const AssetsPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t } = useI18n();
-  const { db, getSite, resolvePersonName, setModal } = useOps();
+  const { db, isAdmin, getSite, resolvePersonName, setModal } = useOps();
 
   const tab = params.tab || "";
 
@@ -31,7 +31,7 @@ export const AssetsPage: React.FC = () => {
         title={t("质保与备件")}
         subtitle={t("查看质保到期提醒，追溯设备更换与现场备件消耗。")}
         actions={
-          tab === "parts" ? (
+          isAdmin && (tab === "parts" ? (
             <Button variant="primary" onClick={() => setModal({ type: "part" })}>
               <Plus className="h-4 w-4" />
               {t("登记消耗")}
@@ -40,7 +40,7 @@ export const AssetsPage: React.FC = () => {
             <Button variant="secondary" onClick={() => navigate("sites")}>
               {t(tab === "replacements" ? "在站点档案发起更换" : "在站点档案登记设备")}
             </Button>
-          )
+          ))
         }
       />
 
@@ -199,13 +199,13 @@ export const AssetsPage: React.FC = () => {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <Button
+                      {isAdmin && <Button
                         variant="secondary"
                         size="sm"
                         onClick={() => setModal({ type: "equipment", siteId: site.id, index })}
                       >
                         {t("编辑")}
-                      </Button>
+                      </Button>}
                     </td>
                   </tr>
                 ))}

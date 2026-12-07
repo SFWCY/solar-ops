@@ -7,6 +7,7 @@ import {
   seedData,
 } from "@/data/seed";
 import { useI18n } from "@/i18n";
+import { roleLabels } from "@/lib/access";
 import { isOverdueTicket } from "@/lib/geo";
 import type {
   OpsDatabase,
@@ -33,6 +34,7 @@ export interface StaffDirectoryEntry {
   roleLabel: string;
   team: string;
   username?: string;
+  role?: PlatformUser["role"];
   legacy?: boolean;
 }
 
@@ -97,10 +99,10 @@ export function getAccountName(): string | undefined {
   return document.querySelector('meta[name="solar-account"]')?.getAttribute("content") || undefined;
 }
 
-export function getAccountRole(): "admin" | "dispatcher" | "field" {
+export function getAccountRole(): PlatformUser["role"] {
   const raw = document.querySelector('meta[name="solar-role"]')?.getAttribute("content");
-  if (raw === "admin" || raw === "dispatcher" || raw === "field") return raw;
-  return "admin";
+  if (raw === "admin" || raw === "dispatcher" || raw === "field" || raw === "surveyor") return raw;
+  return getAccountName() ? "dispatcher" : "admin";
 }
 
 export function getCsrfToken(): string | undefined {
@@ -132,18 +134,15 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   });
 }
 
-export function getStorageKey(accountName?: string): string {
-  return accountName ? `rixun-demo-v1:${accountName}` : "rixun-demo-v1";
-}
-
-function loadDatabase(storageKey: string, accountName?: string): OpsDatabase {
+function clearLegacyWorkspaceCache() {
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (raw) return migrateLifecycle(JSON.parse(raw) as OpsDatabase);
+    for (let index = localStorage.length - 1; index >= 0; index--) {
+      const key = localStorage.key(index);
+      if (key?.startsWith("rixun-demo-v1:")) localStorage.removeItem(key);
+    }
   } catch {
-    // fallback below
+    // The authenticated workspace is always hydrated from the server.
   }
-  return accountName ? emptyDatabase() : seedData();
 }
 
 function getLegacyOfflineBlobKey(accountName?: string): string {
@@ -516,6 +515,9 @@ interface OpsContextValue {
   db: OpsDatabase;
   accountName?: string;
   currentUser: PlatformUser | null;
+  isAdmin: boolean;
+  canEditSurvey: boolean;
+  canRecordFieldWork: boolean;
   staffDirectory: StaffDirectoryEntry[];
   assignablePeople: string[];
   availableTeams: string[];
@@ -575,11 +577,11 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 }) => {
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
-  const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
+  const initialRole = getAccountRole();
   const itemPrefix = useMemo(() => getOfflineItemPrefix(accountName), [accountName]);
   const legacyOfflineKey = useMemo(() => getLegacyOfflineBlobKey(accountName), [accountName]);
 
-  const [rawDb, setRawDb] = useState<OpsDatabase>(() => loadDatabase(storageKey, accountName));
+  const [rawDb, setRawDb] = useState<OpsDatabase>(() => accountName ? emptyDatabase() : seedData());
   const [offlineWorkMap, setOfflineWorkMap] = useState<Record<string, OfflineWorkEntry>>(() =>
     readOfflineWorkMap(accountName)
   );
@@ -601,20 +603,27 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       ? {
           username: accountName,
           displayName: accountName,
-          role: getAccountRole(),
+          role: initialRole,
           team: "",
           active: true,
           createdAt: 0,
         }
       : null
   );
+  const role = currentUser?.role || initialRole;
+  const isAdmin = role === "admin";
+  const canEditSurvey = isAdmin || role === "surveyor";
+  const canRecordFieldWork = isAdmin || role === "field";
+  useEffect(() => {
+    if (accountName) clearLegacyWorkspaceCache();
+  }, [accountName]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [ambiguousLegacyNames, setAmbiguousLegacyNames] = useState<string[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
-  const [modal, setModal] = useState<ModalState>({ type: "none" });
+  const [modal, setModalState] = useState<ModalState>({ type: "none" });
   const [toastMessage, setToastMessage] = useState<ToastMessage | null>(null);
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
 
@@ -643,7 +652,34 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [t]
   );
 
-  const closeModal = useCallback(() => setModal({ type: "none" }), []);
+  const setModal = useCallback((next: ModalState) => {
+    switch (next.type) {
+      case "build-survey":
+        if (!canEditSurvey) return;
+        break;
+      case "build-stage":
+      case "work":
+        if (!canRecordFieldWork) return;
+        break;
+      case "reason":
+        if (!isAdmin && !(role === "field" && next.target === "paused")) return;
+        break;
+      case "none":
+      case "global-search":
+      case "alerts":
+      case "demo-info":
+      case "account":
+      case "change-password":
+      case "more-menu":
+      case "ticket-drawer":
+        break;
+      default:
+        if (!isAdmin) return;
+    }
+    setModalState(next);
+  }, [canEditSurvey, canRecordFieldWork, isAdmin, role]);
+
+  const closeModal = useCallback(() => setModalState({ type: "none" }), []);
 
   const setTech = useCallback((next: string) => {
     setTechState(next);
@@ -693,13 +729,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       lastRemoteDbRef.current = normalized;
       setRawDb(normalized);
       setLastSyncedAt(Date.now());
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(normalized));
-      } catch {
-        // ignore quota errors on local read-only cache
-      }
     },
-    [storageKey]
+    []
   );
 
   const reloadStaff = useCallback(async () => {
@@ -738,6 +769,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       try {
         if (silent && hydratedRef.current) {
           const verRes = await apiFetch("api/state/version");
+          if (verRes.status === 401) window.location.reload();
           if (!verRes.ok) return;
           const verInfo = (await verRes.json()) as { initialized: boolean; revision: number };
           if (verInfo.initialized && verInfo.revision === serverRevisionRef.current) {
@@ -745,6 +777,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           }
         }
         const res = await apiFetch("api/state");
+        if (res.status === 401) window.location.reload();
         if (!res.ok) return;
         const data = (await res.json()) as {
           initialized: boolean;
@@ -755,7 +788,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           return;
         }
         if (!data.initialized) {
-          if (data.revision === 0 && !bootstrapLockRef.current) {
+          if (isAdmin && data.revision === 0 && !bootstrapLockRef.current) {
             bootstrapLockRef.current = true;
             try {
               const bootRes = await apiFetch("api/state/bootstrap", {
@@ -797,7 +830,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         if (!silent) showToast("同步失败，请检查网络连接。");
       }
     },
-    [accountName, applyRemoteDb, showToast]
+    [accountName, applyRemoteDb, isAdmin, showToast]
   );
 
   const apiMutate = useCallback(
@@ -905,7 +938,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   }, [accountName]);
 
   const resumeOfflineWork = useCallback(async () => {
-    if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    if (!canRecordFieldWork || !accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
     if (resumingOfflineRef.current) return;
     resumingOfflineRef.current = true;
     try {
@@ -986,7 +1019,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
               return;
             }
 
-            if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
+            if (res.status >= 400 && res.status < 500 && res.status !== 401) {
               const errPayload = (await res.json().catch(() => ({}))) as {
                 message?: string;
                 error?: string;
@@ -1042,7 +1075,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     } finally {
       resumingOfflineRef.current = false;
     }
-  }, [accountName, refreshFromServer, showToast, t]);
+  }, [accountName, canRecordFieldWork, refreshFromServer, showToast, t]);
 
   const resetWorkspace = useCallback(
     async (mode: "blank" | "uninitialized" = "blank") => {
@@ -1072,6 +1105,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 
   const transitionTicket = useCallback(
     async (ticketId: string, target: TicketStatus, reason = ""): Promise<boolean> => {
+      if (!canRecordFieldWork) return false;
       try {
         await apiMutate(`api/tickets/${encodeURIComponent(ticketId)}/transition`, "POST", {
           target,
@@ -1084,7 +1118,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         return false;
       }
     },
-    [apiMutate, showToast]
+    [apiMutate, canRecordFieldWork, showToast]
   );
 
   const generatePlans = useCallback(
@@ -1203,7 +1237,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 
   const runAutoDuePlanSweep = useCallback(async () => {
     const cur = lastRemoteDbRef.current;
-    if (!cur || !accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    if (!isAdmin || !cur || !accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
     const horizon = d(14);
     const activeSites = new Set(cur.sites.filter((s) => s.state === "在管").map((s) => s.id));
     const existingKeys = new Set(
@@ -1219,7 +1253,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     if (hasDue) {
       await generatePlans(false);
     }
-  }, [accountName, generatePlans]);
+  }, [accountName, generatePlans, isAdmin]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -1291,8 +1325,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       }
     };
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && modalTypeRef.current === "none") {
+      if (document.visibilityState !== "visible") return;
+      if (modalTypeRef.current === "none") {
         void refreshFromServer(true);
+      } else {
+        void apiFetch("api/me").then((res) => {
+          if (res.status === 401) window.location.reload();
+        }).catch(() => {});
       }
     }, 12000);
     window.addEventListener("focus", onFocus);
@@ -1307,7 +1346,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setModal((prev) => (prev.type === "global-search" ? { type: "none" } : { type: "global-search" }));
+        setModalState((prev) => (prev.type === "global-search" ? { type: "none" } : { type: "global-search" }));
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -1317,11 +1356,6 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const ambiguousNameSet = useMemo(() => new Set(ambiguousLegacyNames), [ambiguousLegacyNames]);
 
   const staffDirectory = useMemo<StaffDirectoryEntry[]>(() => {
-    const roleLabelMap: Record<PlatformUser["role"], string> = {
-      admin: "管理员",
-      dispatcher: "调度员",
-      field: "现场工程",
-    };
     const byId = new Map<string, StaffDirectoryEntry>();
     const uniqueNameToUsername = new Map<string, string | null>();
     const lowerUsernames = new Set(staffList.map((s) => s.username.toLowerCase()));
@@ -1330,9 +1364,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       byId.set(s.username, {
         id: s.username,
         name,
-        roleLabel: roleLabelMap[s.role] || "现场工程",
+        roleLabel: roleLabels[s.role],
         team: s.team || "",
         username: s.username,
+        role: s.role,
       });
       const collidesWithOtherUsername =
         name.toLowerCase() !== s.username.toLowerCase() && lowerUsernames.has(name.toLowerCase());
@@ -1435,7 +1470,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const assignablePeople = useMemo(() => staffDirectory.map((item) => item.id), [staffDirectory]);
 
   const availableTeams = useMemo(() => {
-    const set = new Set<string>(buildTeams);
+    const set = new Set<string>(role === "admin" || role === "dispatcher" ? buildTeams : []);
     for (const s of staffList) {
       if (s.team?.trim()) set.add(s.team.trim());
     }
@@ -1446,7 +1481,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       if (mv.team?.trim()) set.add(mv.team.trim());
     }
     return Array.from(set);
-  }, [staffList, db.construction, db.stockMoves]);
+  }, [role, staffList, db.construction, db.stockMoves]);
 
   useEffect(() => {
     if (staffList.length > 0 && tech && !staffByIdMap.has(tech)) {
@@ -1466,7 +1501,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const reminders = useMemo(() => computeReminders(db, todayStr), [db, todayStr]);
   const stockBalance = useMemo(() => computeStockBalance(db), [db]);
   const stockAlerts = useMemo(() => computeStockAlerts(db), [db]);
-  const offlineWorkEntries = useMemo(() => Object.values(offlineWorkMap), [offlineWorkMap]);
+  const offlineWorkEntries = useMemo(() => canRecordFieldWork ? Object.values(offlineWorkMap) : [], [offlineWorkMap, canRecordFieldWork]);
   const offlinePendingCount = useMemo(
     () => offlineWorkEntries.filter((e) => e.status !== "conflict").length,
     [offlineWorkEntries]
@@ -1481,6 +1516,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       db,
       accountName,
       currentUser,
+      isAdmin,
+      canEditSurvey,
+      canRecordFieldWork,
       staffDirectory,
       assignablePeople,
       availableTeams,
@@ -1495,7 +1533,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       offlineWorkEntries,
       discardOfflineWork,
       exportOfflineWork,
-      legacyOfflineRecords,
+      legacyOfflineRecords: isAdmin ? legacyOfflineRecords : [],
       exportLegacyOfflineRecord,
       dismissLegacyOfflineRecord,
       refreshFromServer,
@@ -1531,6 +1569,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       db,
       accountName,
       currentUser,
+      isAdmin,
+      canEditSurvey,
+      canRecordFieldWork,
       staffDirectory,
       assignablePeople,
       availableTeams,
@@ -1556,6 +1597,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       setTech,
       online,
       modal,
+      setModal,
       closeModal,
       toastMessage,
       showToast,
@@ -1584,7 +1626,7 @@ export function useOps(): OpsContextValue {
   return ctx;
 }
 
-export function useStaffOptions(): { value: string; label: string }[] {
+export function useStaffOptions(workAssignees = false): { value: string; label: string }[] {
   const { staffDirectory } = useOps();
   const { t } = useI18n();
   return useMemo(() => {
@@ -1592,12 +1634,12 @@ export function useStaffOptions(): { value: string; label: string }[] {
     for (const entry of staffDirectory) {
       counts.set(entry.name, (counts.get(entry.name) || 0) + 1);
     }
-    return staffDirectory.map((entry) => ({
+    return staffDirectory.filter((entry) => !workAssignees || !entry.role || ["field", "admin"].includes(entry.role)).map((entry) => ({
       value: entry.id,
       label:
         entry.username && (counts.get(entry.name) || 0) > 1
           ? `${t(entry.name)} (@${entry.username})`
           : t(entry.name),
     }));
-  }, [staffDirectory, t]);
+  }, [staffDirectory, t, workAssignees]);
 }

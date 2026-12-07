@@ -19,7 +19,7 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SurveyModal: React.FC = () => {
-  const { db, modal, closeModal, getBuild, getSite, availableTeams, apiMutate, showToast } = useOps();
+  const { db, modal, closeModal, getBuild, getSite, availableTeams, isAdmin, staffDirectory, apiMutate, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -37,6 +37,8 @@ export const SurveyModal: React.FC = () => {
   const [meter, setMeter] = useState("");
   const [date, setDate] = useState(today);
   const [team, setTeam] = useState("");
+  const [surveyor, setSurveyor] = useState("");
+  const [assignmentOnly, setAssignmentOnly] = useState(false);
   const [installDate, setInstallDate] = useState("");
   const [kitId, setKitId] = useState(demoKits[0].id);
   const [lat, setLat] = useState("");
@@ -60,6 +62,8 @@ export const SurveyModal: React.FC = () => {
     setMeter(job?.survey.meter || "");
     setDate(job?.survey.date || today);
     setTeam(job?.team || "");
+    setSurveyor(job?.surveyor || "");
+    setAssignmentOnly(Boolean(isAdmin && job && !job.survey.date));
     setInstallDate(job?.installDate || "");
     setKitId(job?.kitId || demoKits[0].id);
     setLat(site?.lat != null ? String(site.lat) : "");
@@ -70,7 +74,7 @@ export const SurveyModal: React.FC = () => {
     setDocs(job?.survey.docs || {});
     setDocPhotos(job?.survey.docPhotos || {});
     setError("");
-  }, [open, job, site]);
+  }, [open, job, site, isAdmin]);
 
   const onDocPhotoChange = async (key: string, file: File | null) => {
     if (!file) return;
@@ -114,23 +118,27 @@ export const SurveyModal: React.FC = () => {
     e.preventDefault();
     if (uploadingCount > 0) return;
     setError("");
-    if (!name.trim() || !contact.trim() || !region.trim() || !meter.trim()) {
+    if (assignmentOnly && (!name.trim() || !region.trim() || !surveyor)) {
+      setError(t("请填写站点、区域并选择勘查负责人。"));
+      return;
+    }
+    if (!assignmentOnly && (!name.trim() || !contact.trim() || !region.trim() || !meter.trim())) {
       setError(t("请输入站点、区域、住户姓名和电表号。"));
       return;
     }
-    if (!validDate(date) || (installDate && !validDate(installDate))) {
+    if (!assignmentOnly && (!validDate(date) || (installDate && !validDate(installDate)))) {
       setError(t("请填写有效日期。"));
       return;
     }
     const latNum = Number(lat);
     const lngNum = Number(lng);
-    if (
+    if (!assignmentOnly && (
       !lat.trim() ||
       !lng.trim() ||
       Math.abs(latNum) > 90 ||
       Math.abs(lngNum) > 180 ||
       !Number.isFinite(latNum + lngNum)
-    ) {
+    )) {
       setError(t("请填写有效的经纬度。"));
       return;
     }
@@ -143,9 +151,7 @@ export const SurveyModal: React.FC = () => {
         region: region.trim(),
         meter: meter.trim(),
         date,
-        installDate,
-        team,
-        kitId,
+        ...(isAdmin ? { installDate, team, kitId, surveyor, assignmentOnly } : {}),
         lat: latNum,
         lng: lngNum,
         address: address.trim(),
@@ -166,76 +172,115 @@ export const SurveyModal: React.FC = () => {
     <Dialog
       open={open}
       onOpenChange={(v) => !v && closeModal()}
-      title={t(job ? "编辑勘查和安装排期" : "新增住户勘查")}
+      title={t(job ? (isAdmin ? "编辑勘查和安装排期" : "编辑勘查") : "新增住户勘查")}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {isAdmin && !job?.survey.date && (
+          <label className="flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm font-medium">
+            <Checkbox checked={assignmentOnly} onCheckedChange={setAssignmentOnly} ariaLabel={t("仅下发勘查任务")} />
+            {t("仅下发勘查任务")}
+          </label>
+        )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <FieldLabel label={t("站点名称")} required>
-            <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
+            <Input aria-label={t("站点名称")} value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
           </FieldLabel>
-          <FieldLabel label={t("住户姓名")} required>
-            <Input value={contact} onChange={(e) => setContact(e.target.value)} maxLength={45} required />
+          <FieldLabel label={t("住户姓名")} required={!assignmentOnly}>
+            <Input aria-label={t("住户姓名")} value={contact} onChange={(e) => setContact(e.target.value)} maxLength={45} required={!assignmentOnly} />
           </FieldLabel>
           <FieldLabel label={t("区域 / 府")} required>
-            <Input value={region} onChange={(e) => setRegion(e.target.value)} maxLength={40} required />
+            <Input aria-label={t("区域 / 府")} value={region} onChange={(e) => setRegion(e.target.value)} maxLength={40} required />
           </FieldLabel>
-          <FieldLabel label={t("电表号")} required>
-            <Input value={meter} onChange={(e) => setMeter(e.target.value)} maxLength={45} required />
-          </FieldLabel>
-          <FieldLabel label={t("勘查日期")} required>
-            <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
-          </FieldLabel>
-          <FieldLabel label={t("安装大队")}>
-            <Select
-              value={team}
-              onValueChange={setTeam}
-              triggerClassName="w-full"
-              options={[
-                { value: "", label: t("待安排") },
-                ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
-              ]}
-            />
-          </FieldLabel>
-          <FieldLabel label={t("计划安装日")}>
-            <Input type="date" value={installDate} onChange={(e) => setInstallDate(e.target.value)} />
-          </FieldLabel>
-          <FieldLabel label={t("物料套件")}>
-            <Select
-              value={kitId}
-              onValueChange={setKitId}
-              disabled={issued}
-              triggerClassName="w-full"
-              options={demoKits.map((k) => ({ value: k.id, label: t(k.name) }))}
-            />
-          </FieldLabel>
-          <FieldLabel label={t("纬度")} required>
-            <Input
-              type="number"
-              min="-90"
-              max="90"
-              step="any"
-              value={lat}
-              onChange={(e) => setLat(e.target.value)}
-              required
-            />
-          </FieldLabel>
-          <FieldLabel label={t("经度")} required>
-            <Input
-              type="number"
-              min="-180"
-              max="180"
-              step="any"
-              value={lng}
-              onChange={(e) => setLng(e.target.value)}
-              required
-            />
-          </FieldLabel>
-          <div className="sm:col-span-2">
-            <Button variant="secondary" size="sm" onClick={locateCurrent}>
-              <LocateFixed className="h-3.5 w-3.5" />
-              {t("采集当前位置")}
-            </Button>
-          </div>
+          {!assignmentOnly && (
+            <>
+              <FieldLabel label={t("电表号")} required>
+                <Input aria-label={t("电表号")} value={meter} onChange={(e) => setMeter(e.target.value)} maxLength={45} required />
+              </FieldLabel>
+              <FieldLabel label={t("勘查日期")} required>
+                <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
+              </FieldLabel>
+            </>
+          )}
+          {isAdmin && (
+            <>
+              <FieldLabel label={t("勘查负责人")}>
+                <Select
+                  value={surveyor}
+                  ariaLabel={t("勘查负责人")}
+                  onValueChange={setSurveyor}
+                  triggerClassName="w-full"
+                  options={[
+                    { value: "", label: t("未指派") },
+                    ...staffDirectory.filter((person) => person.role === "surveyor").map((person) => ({
+                      value: person.id, label: `${person.name} · ${person.id}`,
+                    })),
+                    ...(surveyor && !staffDirectory.some((person) => person.id === surveyor && person.role === "surveyor")
+                      ? [{ value: surveyor, label: surveyor }]
+                      : []),
+                  ]}
+                />
+              </FieldLabel>
+              {!assignmentOnly && (
+                <>
+                  <FieldLabel label={t("安装大队")}>
+                    <Select
+                      value={team}
+                      onValueChange={setTeam}
+                      triggerClassName="w-full"
+                      options={[
+                        { value: "", label: t("待安排") },
+                        ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
+                      ]}
+                    />
+                  </FieldLabel>
+                  <FieldLabel label={t("计划安装日")}>
+                    <Input type="date" value={installDate} onChange={(e) => setInstallDate(e.target.value)} />
+                  </FieldLabel>
+                  <FieldLabel label={t("物料套件")}>
+                    <Select
+                      value={kitId}
+                      onValueChange={setKitId}
+                      disabled={issued}
+                      triggerClassName="w-full"
+                      options={demoKits.map((k) => ({ value: k.id, label: t(k.name) }))}
+                    />
+                  </FieldLabel>
+                </>
+              )}
+            </>
+          )}
+          {!assignmentOnly && (
+            <>
+              <FieldLabel label={t("纬度")} required>
+                <Input
+                  type="number"
+                  min="-90"
+                  max="90"
+                  step="any"
+                  aria-label={t("纬度")} value={lat}
+                  onChange={(e) => setLat(e.target.value)}
+                  required
+                />
+              </FieldLabel>
+              <FieldLabel label={t("经度")} required>
+                <Input
+                  type="number"
+                  min="-180"
+                  max="180"
+                  step="any"
+                  aria-label={t("经度")} value={lng}
+                  onChange={(e) => setLng(e.target.value)}
+                  required
+                />
+              </FieldLabel>
+              <div className="sm:col-span-2">
+                <Button variant="secondary" size="sm" onClick={locateCurrent}>
+                  <LocateFixed className="h-3.5 w-3.5" />
+                  {t("采集当前位置")}
+                </Button>
+              </div>
+            </>
+          )}
           <FieldLabel label={t("详细地址")}>
             <Input value={address} onChange={(e) => setAddress(e.target.value)} maxLength={150} />
           </FieldLabel>
@@ -247,7 +292,7 @@ export const SurveyModal: React.FC = () => {
           </FieldLabel>
         </div>
 
-        <fieldset className="rounded-lg border border-slate-200 p-3">
+        {!assignmentOnly && <fieldset className="rounded-lg border border-slate-200 p-3">
           <legend className="px-1 text-xs font-medium text-slate-700">{t("前期勘查资料")}</legend>
           <div className="mt-1 grid grid-cols-1 gap-3 sm:grid-cols-2">
             {surveyEvidence.map(([key, label]) => {
@@ -307,7 +352,7 @@ export const SurveyModal: React.FC = () => {
               );
             })}
           </div>
-        </fieldset>
+        </fieldset>}
 
         {uploadingCount > 0 && (
           <p className="text-xs font-medium text-emerald-700">{t("正在压缩并上传照片，请稍候...")}</p>
@@ -318,7 +363,7 @@ export const SurveyModal: React.FC = () => {
             {t("取消")}
           </Button>
           <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
-            {t("保存")}
+            {t(assignmentOnly ? "下发勘查" : "保存")}
           </Button>
         </div>
       </form>

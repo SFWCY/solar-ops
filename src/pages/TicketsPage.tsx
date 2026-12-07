@@ -27,6 +27,7 @@ export const TicketsPage: React.FC = () => {
   const { t, fmt } = useI18n();
   const {
     db,
+    isAdmin,
     resolvePersonName,
     matchesPerson,
     getSite,
@@ -257,7 +258,7 @@ export const TicketsPage: React.FC = () => {
             <table className="w-full whitespace-nowrap text-left text-[13px]">
               <thead className="border-b border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-500">
                 <tr>
-                  <th className="w-10 px-4 py-2.5">{t("选择")}</th>
+                  {isAdmin && <th className="w-10 px-4 py-2.5">{t("选择")}</th>}
                   <th className="px-4 py-2.5">{t("任务 / 站点")}</th>
                   <th className="px-4 py-2.5">{t("类型")}</th>
                   <th className="px-4 py-2.5">{t("优先级")}</th>
@@ -278,7 +279,7 @@ export const TicketsPage: React.FC = () => {
                       onClick={() => setModal({ type: "ticket-drawer", ticketId: ticket.id })}
                       className="cursor-pointer transition-colors hover:bg-slate-50/90"
                     >
-                      <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                      {isAdmin && <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                         {canSelect && (
                           <Checkbox
                             checked={bulkSelection.has(ticket.id)}
@@ -286,7 +287,7 @@ export const TicketsPage: React.FC = () => {
                             ariaLabel={`${t("选择")} ${ticket.id}`}
                           />
                         )}
-                      </td>
+                      </td>}
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-900">{t(ticket.title)}</div>
                         <div className="mt-0.5 text-xs text-slate-500">
@@ -313,7 +314,7 @@ export const TicketsPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1">
-                          {["new", "assigned", "paused"].includes(ticket.status) && (
+                          {isAdmin && ["new", "assigned", "paused"].includes(ticket.status) && (
                             <Button
                               variant="ghost"
                               size="sm"

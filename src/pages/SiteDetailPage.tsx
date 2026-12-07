@@ -12,7 +12,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const SiteDetailPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, getBuild, resolvePersonName, setModal } = useOps();
+  const { db, isAdmin, getSite, getBuild, resolvePersonName, setModal } = useOps();
 
   const site = getSite(params.id);
   if (!site) {
@@ -46,9 +46,9 @@ export const SiteDetailPage: React.FC = () => {
             <Button variant="secondary" onClick={() => navigate("sites")}>
               {t("站点列表")}
             </Button>
-            <Button variant="secondary" onClick={() => setModal({ type: "site-form", siteId: site.id })}>
+            {isAdmin && <Button variant="secondary" onClick={() => setModal({ type: "site-form", siteId: site.id })}>
               {t("编辑档案")}
-            </Button>
+            </Button>}
             {nav && (
               <a
                 href={nav}
@@ -66,7 +66,7 @@ export const SiteDetailPage: React.FC = () => {
                 {t("施工记录")}
               </Button>
             )}
-            {site.state === "在管" && (
+            {isAdmin && site.state === "在管" && (
               <Button
                 variant="primary"
                 onClick={() => setModal({ type: "ticket-form", siteId: site.id })}
@@ -193,7 +193,7 @@ export const SiteDetailPage: React.FC = () => {
                   {t("施工详情")}
                 </Button>
               ) : null
-            ) : (
+            ) : isAdmin && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -271,7 +271,7 @@ export const SiteDetailPage: React.FC = () => {
       <Card className="overflow-hidden">
         <CardHeader
           title={t("设备档案")}
-          actions={
+          actions={isAdmin &&
             <Button
               variant="secondary"
               size="sm"
@@ -292,7 +292,7 @@ export const SiteDetailPage: React.FC = () => {
                   <th className="px-4 py-2.5">{t("设备型号")}</th>
                   <th className="px-4 py-2.5">{t("序列号")}</th>
                   <th className="px-4 py-2.5">{t("质保到期")}</th>
-                  <th className="px-4 py-2.5 text-right">{t("操作")}</th>
+                  {isAdmin && <th className="px-4 py-2.5 text-right">{t("操作")}</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -303,7 +303,7 @@ export const SiteDetailPage: React.FC = () => {
                     <td className="tabular-nums px-4 py-2.5 text-slate-700">
                       {device.warranty || t("未记录")}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
+                    {isAdmin && <td className="px-4 py-2.5 text-right">
                       <div className="inline-flex gap-1.5">
                         <Button
                           variant="secondary"
@@ -327,7 +327,7 @@ export const SiteDetailPage: React.FC = () => {
                           {t("更换")}
                         </Button>
                       </div>
-                    </td>
+                    </td>}
                   </tr>
                 ))}
               </tbody>

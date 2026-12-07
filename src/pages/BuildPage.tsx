@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Camera, Map as MapIcon, Plus } from "lucide-react";
+import { Camera, ChevronRight, Map as MapIcon, Plus } from "lucide-react";
 import { buildStages } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { collectJobPhotoCount } from "@/lib/geo";
@@ -27,7 +27,7 @@ const stageBarColors: Record<BadgeTone, string> = {
 export const BuildPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal, availableTeams } = useOps();
+  const { db, getSite, setModal, availableTeams, currentUser, canEditSurvey } = useOps();
 
   const { q = "", phase = "", team = "", view = "" } = params;
 
@@ -57,6 +57,61 @@ export const BuildPage: React.FC = () => {
     db.construction.filter((job) => !team || job.team === team).length
   );
 
+  if (currentUser?.role === "surveyor") {
+    const search = q.trim().toLowerCase();
+    const surveys = db.construction.filter((job) => {
+      const site = getSite(job.siteId);
+      return [job.siteId, site?.name, site?.contact, site?.region]
+        .some((value) => value?.toLowerCase().includes(search));
+    });
+    return (
+      <div className="space-y-4">
+        <PageHeader
+          title={t("我的勘查")}
+          subtitle={t("查看和补充指派给你的住户勘查资料。")}
+          actions={
+            <Button variant="primary" onClick={() => setModal({ type: "build-survey" })}>
+              <Plus className="h-4 w-4" />
+              {t("新增勘查")}
+            </Button>
+          }
+        />
+        <SearchInput value={q} onChange={(event) => setQuery({ q: event.target.value })} placeholder={t("搜索住户或站点")} />
+        <Card>
+          {surveys.length === 0 ? (
+            <EmptyState message={t("暂无匹配的勘查记录")} />
+          ) : (
+            <ul className="divide-y divide-slate-100">
+              {surveys.map((job) => {
+                const site = getSite(job.siteId);
+                return (
+                  <li key={job.siteId}>
+                    <button
+                      type="button"
+                      onClick={() => navigate("buildjob", { id: job.siteId })}
+                      className="flex w-full items-center gap-3 px-4 py-3.5 text-left hover:bg-slate-50"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-semibold text-slate-900">{site?.name || job.siteId}</div>
+                        <div className="mt-1 truncate text-xs text-slate-500">
+                          {[site?.contact, site?.region, job.survey.date].filter(Boolean).join(" · ")}
+                        </div>
+                      </div>
+                      <Badge tone={job.surveyLocked ? "slate" : "emerald"}>
+                        {t(job.surveyLocked ? "已锁定" : job.survey.date ? "可编辑" : "待勘查")}
+                      </Badge>
+                      <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -73,10 +128,12 @@ export const BuildPage: React.FC = () => {
               <MapIcon className="h-4 w-4 text-slate-500" />
               {t("施工地图")}
             </Button>
-            <Button variant="primary" onClick={() => setModal({ type: "build-survey" })}>
-              <Plus className="h-4 w-4" />
-              {t("新增勘查")}
-            </Button>
+            {canEditSurvey && (
+              <Button variant="primary" onClick={() => setModal({ type: "build-survey" })}>
+                <Plus className="h-4 w-4" />
+                {t("新增勘查")}
+              </Button>
+            )}
           </>
         }
       />

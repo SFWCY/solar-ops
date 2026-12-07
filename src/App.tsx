@@ -1,7 +1,8 @@
 import React from "react";
 import { I18nProvider } from "@/i18n";
 import { RouterProvider, useRouter } from "@/router/hash-router";
-import { getAccountName, OpsProvider } from "@/store/ops-store";
+import { getAccountName, OpsProvider, useOps } from "@/store/ops-store";
+import { canViewPage, homePage } from "@/lib/access";
 import { DesktopShell } from "@/components/layout/DesktopShell";
 import { MobileShell } from "@/components/layout/MobileShell";
 import { ModalHost } from "@/components/modals/SystemModals";
@@ -24,7 +25,14 @@ import { PrdPage } from "@/pages/PrdPage";
 import { FieldMobilePage } from "@/pages/FieldMobilePage";
 
 const PageView: React.FC = () => {
-  const { page } = useRouter();
+  const { page, phonePage, navigate } = useRouter();
+  const { currentUser } = useOps();
+  const role = currentUser?.role;
+  const allowed = canViewPage(role, page);
+  React.useEffect(() => {
+    if (!allowed) navigate(homePage(role, phonePage));
+  }, [allowed, navigate, phonePage, role]);
+  if (!allowed) return null;
   switch (page) {
     case "overview":
       return <OverviewPage />;
