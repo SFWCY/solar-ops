@@ -100,9 +100,9 @@ export const DemoInfoModal: React.FC = () => {
     offlineWorkEntries,
     discardOfflineWork,
     exportOfflineWork,
-    legacyV17Records,
-    exportLegacyV17Record,
-    dismissLegacyV17Record,
+    legacyOfflineRecords,
+    exportLegacyOfflineRecord,
+    dismissLegacyOfflineRecord,
     resetWorkspace,
     showToast,
   } = useOps();
@@ -146,7 +146,7 @@ export const DemoInfoModal: React.FC = () => {
             <div className="font-semibold">
               {offlineConflictCount > 0
                 ? t("离线待传 {0} 条 · 冲突待核对 {1} 条", fmt(offlinePendingCount), fmt(offlineConflictCount))
-                : t("当前本机有 {0} 张工单的离线现场记录待联网同步。", fmt(offlinePendingCount))}
+                : t("本机有 {0} 条离线现场记录待联网同步。", fmt(offlinePendingCount))}
             </div>
             <div className="space-y-1.5">
               {offlineWorkEntries.map((entry) => {
@@ -192,12 +192,12 @@ export const DemoInfoModal: React.FC = () => {
           </div>
         )}
 
-        {legacyV17Records.length > 0 && (
+        {legacyOfflineRecords.length > 0 && (
           <div className="space-y-2 rounded-lg border border-sky-200 bg-sky-50/70 p-3 text-xs text-sky-900">
             <div className="font-semibold">
-              {t("检测到 {0} 份旧版本遗留离线缓存，可导出留档或清理。", fmt(legacyV17Records.length))}
+              {t("检测到 {0} 份旧版本遗留离线缓存，可导出留档或清理。", fmt(legacyOfflineRecords.length))}
             </div>
-            {legacyV17Records.map((rec) => (
+            {legacyOfflineRecords.map((rec) => (
               <div
                 key={rec.storageKey}
                 className="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-200 bg-white/90 px-2.5 py-2 text-[11px]"
@@ -207,14 +207,14 @@ export const DemoInfoModal: React.FC = () => {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => exportLegacyV17Record(rec.storageKey)}
+                    onClick={() => exportLegacyOfflineRecord(rec.storageKey)}
                   >
                     {t("导出 JSON")}
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => dismissLegacyV17Record(rec.storageKey)}
+                    onClick={() => dismissLegacyOfflineRecord(rec.storageKey)}
                   >
                     {t("清理旧缓存")}
                   </Button>
@@ -433,7 +433,7 @@ export const MoreMenuModal: React.FC = () => {
             </Button>
             <Button variant="secondary" size="sm" onClick={() => setModal({ type: "demo-info" })}>
               <Database className="h-3.5 w-3.5" />
-              {t("演示数据")}
+              {t(accountName ? "数据管理" : "演示数据")}
             </Button>
             {accountName && (
               <Button variant="danger" size="sm" onClick={() => logout(phonePage)}>

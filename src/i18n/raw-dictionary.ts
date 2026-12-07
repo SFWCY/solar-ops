@@ -1,5 +1,8 @@
 export const rawDictionary = `
 # Navigation and shared controls
+数据管理|Data management|จัดการข้อมูล
+待迁移的离线工单记录|Offline work awaiting migration|บันทึกใบงานออฟไลน์ที่รอย้ายข้อมูล
+本机有 {0} 条离线现场记录待联网同步。|{0} offline field records on this device are waiting to sync.|มีบันทึกภาคสนามออฟไลน์ {0} รายการบนอุปกรณ์นี้ที่รอซิงค์
 界面语言|Language|ภาษา
 跳到主内容|Skip to main content|ข้ามไปยังเนื้อหาหลัก
 导航|Navigation|การนำทาง

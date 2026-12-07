@@ -534,11 +534,15 @@ export const FieldWorkModal: React.FC = () => {
   const [error, setError] = useState("");
   const [uploadingCount, setUploadingCount] = useState(0);
   const [saving, setSaving] = useState(false);
+  const activeTicketRef = useRef<string | null>(null);
   const sessionRef = useRef(0);
   const submittingRef = useRef(false);
   const requestIdRef = useRef("");
 
   useEffect(() => {
+    const ticketKey = open && ticket ? ticket.uid || ticket.id : null;
+    if (activeTicketRef.current === ticketKey) return;
+    activeTicketRef.current = ticketKey;
     sessionRef.current += 1;
     submittingRef.current = false;
     setUploadingCount(0);
