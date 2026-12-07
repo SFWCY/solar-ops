@@ -323,7 +323,17 @@ function formError(message) {
 }
 window.addEventListener("hashchange", () => {
   if (dialog.open) dialog.close();
-  if (route().page !== "tickets") bulkSelection.clear();
+  const { page, params } = route();
+  if (page !== "tickets") bulkSelection.clear();
+  const dispatch = page === "overview" && !phonePage ? main.querySelector("#dispatch-console") : null;
+  if (dispatch) {
+    const focus = dispatch.contains(document.activeElement) && document.activeElement.getAttribute("href");
+    dispatch.innerHTML = overviewDispatch(params);
+    drawIcons();
+    if (focus) [...dispatch.querySelectorAll("a")].find((item) => item.getAttribute("href") === focus)?.focus({ preventScroll: true });
+    try { sessionStorage.setItem(desktopReturnKey, url(page, params)); } catch {}
+    return;
+  }
   render();
 });
 document.addEventListener("submit", async (event) => {
@@ -384,6 +394,7 @@ document.addEventListener("click", async (event) => {
   const control = event.target.closest("button[data-action]");
   if (!control) return;
   const { action, id, value } = control.dataset;
+  if (control.closest(".inline-menu")) control.closest("details").open = false;
   try { await actions[action]?.(id, value, control); }
   catch (error) { toast(error.message || "操作未完成，请重试。"); }
 });

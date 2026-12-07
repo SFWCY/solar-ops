@@ -1,39 +1,9 @@
 "use strict";
 
 const views = {
-  overview({ queue = "" }) {
-    const opened = db.tickets.filter(isOpen);
-    const due = opened.filter((ticket) => ticket.due === today);
-    const late = opened.filter(isOverdue);
-    const review = opened.filter((ticket) => ticket.status === "review");
-    const duePlans = db.plans.filter((plan) => plan.active && plan.date >= today && plan.date <= d(14));
+  overview(params) {
     const activeSites = db.sites.filter((site) => site.state === "在管").length;
-    const metric = (label, number, subtitle, symbol, tone, href) => '<a class="metric" href="' + href +
-      '"><div class="metric-top">' + label + '<span class="tile-icon ' + tone + '">' + icon(symbol) +
-      '</span></div><div class="metric-num">' + fmt(number) + '</div><div class="metric-foot"><span>' + e(subtitle) +
-      '</span>' + icon("arrow-up-right") + '</div></a>';
-    const queues = [
-      ["", "今天到期", due, "today"], ["late", "已逾期", late, "late"], ["review", "待验收", review, "review"],
-    ];
-    const [selected, , entries, filterBy] = queues.find(([key]) => key === queue) || queues[0];
-    const queueTabs = queues.map(([key, label, items]) =>
-      '<a class="queue-tab" href="' + url("overview", key ? { queue: key } : {}) + '"' +
-      (key === selected ? ' aria-current="page"' : '') + '><span>' + e(label) + '</span><b class="num">' +
-      fmt(items.length) + '</b></a>').join("");
-    const dispatch = [...entries].sort((a, b) =>
-      Number(b.priority === "紧急") - Number(a.priority === "紧急") ||
-      (a.due || "9999").localeCompare(b.due || "9999")).slice(0, 5);
-    const queueList = dispatch.length ? dispatch.map((ticket) => {
-      const site = getSite(ticket.siteId);
-      return '<a class="queue-row" href="' + url("ticket", { id: ticket.id }) + '">' +
-        '<span class="queue-type' + (ticket.priority === "紧急" ? ' urgent' : '') + '">' +
-        icon(ticket.type === "定期巡检" ? "clipboard-check" : "wrench") + '</span>' +
-        '<span class="queue-description"><strong>' + e(ticket.title) + '</strong><small>' +
-        e(ticket.id + " · " + (site?.name || "")) + '</small></span>' +
-        '<span class="queue-assignment"><span>' + e(ticket.owner || "待分配") + '</span><small class="num">' +
-        e(ticket.due || "待排期") + '</small></span>' + status(ticket) + icon("chevron-right") + '</a>';
-    }).join("") : '<div class="queue-empty">' + icon("check-circle-2") + empty("这里没有待处理工单") +
-      link("查看当前待办", url("tickets", { s: "open" }), "text-btn", "arrow-right") + '</div>';
+    const duePlans = db.plans.filter((plan) => plan.active && plan.date >= today && plan.date <= d(14)).length;
     const chartData = Array.from({ length: 7 }, (_, index) => {
       const date = d(index - 6);
       return [date, db.tickets.filter((ticket) => ticket.status === "done" && ticket.completed === date).length];
@@ -41,25 +11,30 @@ const views = {
     const max = Math.max(1, ...chartData.map(([, count]) => count));
     const chart = '<div class="chart">' + chartData.map(([date, count]) => '<div><b style="height:' +
       Math.round(count / max * 85) + 'px">' + (count || "") + "</b><span>" + date.slice(5).replace("-", "/") + "</span></div>").join("") + "</div>";
-    return '<section class="hero overview-hero"><div><span class="hero-label">' + icon("calendar-days") +
-      e(visitDate()) + '</span><span class="hero-timezone" data-native>ICT</span><h1>运营总览</h1><p>跟进工单、施工交付和站点服务。</p>' +
-      '<div class="actions">' + btn("新建工单", "ticket-form", { type: "primary", symbol: "plus" }) +
-      link("运维地图", url("map"), "btn", "map") + '</div></div></section>' +
-      '<section class="metrics overview-metrics" aria-label="运维指标">' +
-      metric("在管站点", activeSites, "共 " + fmt(db.sites.length) + " 条站点档案", "solar-panel", "", url("sites", { s: "在管" })) +
-      metric("当前待办", opened.length, "今日 " + due.length + " 项待处理", "clipboard-list", "orange", url("tickets", { s: "open" })) +
-      metric("逾期工单", late.length, "查看逾期任务", "clock-alert", late.length ? "red" : "", url("tickets", { s: "late" })) +
-      metric("近 14 天应巡检", duePlans.length, "启用的周期计划", "calendar-check", "green", url("plans", { due: "soon" })) +
-      '</section><div class="grid overview"><div class="stack">' +
-      panel("调度队列", '<nav class="queue-tabs" aria-label="调度队列">' + queueTabs + '</nav><div class="queue-list">' +
-        queueList + '</div>', link("查看该组工单", url("tickets", { s: filterBy }), "text-btn", "arrow-up-right"), true) +
-      panel("近 7 天完成工单", chart) +
-      '</div><div class="stack">' + panel("站点分布", '<div id="map" class="map preview" aria-label="站点地图预览"></div>' +
+    const links = [
+      ["solar-panel", activeSites, "在管站点", url("sites", { s: "在管" })],
+      ["clipboard-list", db.tickets.filter(isOpen).length, "当前待办", url("tickets", { s: "open" })],
+      ["calendar-check", duePlans, "近 14 天应巡检", url("plans", { due: "soon" })],
+      ["warehouse", stockAlerts().length, "低库存型号", url("warehouse", { tab: "stock" })],
+    ];
+    const indicators = links.map(([symbol, count, name, href]) => '<a href="' + e(href) +
+      '"><span class="overview-indicator-icon">' + icon(symbol) + '</span><span><small>' + e(name) +
+      '</small><b class="num">' + fmt(count) + '</b></span>' + icon("arrow-up-right") + '</a>').join("");
+    return '<div class="overview-page"><div class="ops-head"><div><p>' + icon("calendar-days") +
+      '<span>' + e(visitDate()) + '</span><span class="ops-timezone" data-native>ICT</span></p><h1>运营总览</h1></div>' +
+      '<div class="actions">' + link("地图调度", url("map", { mode: "tasks" }), "btn", "map") +
+      btn("新建工单", "ticket-form", { type: "primary", symbol: "plus" }) + '</div></div>' +
+      '<section id="dispatch-console" class="dispatch-console" aria-label="调度工作区">' + overviewDispatch(params) + '</section>' +
+      '<nav class="overview-indicators" aria-label="运维指标">' + indicators + '</nav>' +
+      '<div class="grid overview"><div class="stack">' +
+      panel("站点分布", '<div id="map" class="map preview" aria-label="站点地图预览"></div>' +
         '<div class="map-note">' + legend() + "</div>", link("打开地图", url("map"), "text-btn", "arrow-up-right")) +
-      panel("调度提醒", reminderRows(3), btn("全部提醒", "alerts", { type: "quiet" })) + '</div></div>' +
-      '<nav class="overview-shortcuts" aria-label="运营快捷入口">' +
-      link("查看施工进度", url("build"), "btn", "hard-hat") + link("当日安装备货", url("warehouse"), "btn", "package") +
-      link("运维服务期地图", url("map", { mode: "service" }), "btn", "map") + '</nav>';
+      panel("近 7 天完成工单", chart) + '</div><div class="stack">' +
+      panel("调度提醒", reminderRows(3), btn("全部提醒", "alerts", { type: "quiet" })) +
+      panel("建设与服务", '<nav class="ops-links" aria-label="运营快捷入口">' +
+        link("查看施工进度", url("build"), "ops-link", "hard-hat") +
+        link("当日安装备货", url("warehouse"), "ops-link", "package") +
+        link("运维服务期地图", url("map", { mode: "service" }), "ops-link", "map") + '</nav>') + '</div></div></div>';
   },
 
   sites(params) {
@@ -163,43 +138,43 @@ const views = {
     if (!ticket) return title("工单未找到", "", link("返回工单管理", url("tickets"), "btn"));
     const site = getSite(ticket.siteId);
     const ctl = (label, action, opts) => btn(label, action, { id, ...opts });
-    const controls = [link("工单列表", url("tickets"), "btn")];
-    if (["new", "assigned", "paused", "working"].includes(ticket.status)) {
-      controls.push(ctl(ticket.owner ? "转派 / 改期" : "安排派工", "assign", { type: ticket.status === "new" ? "primary" : "" }));
+    const secondary = [];
+    if (["assigned", "paused", "working"].includes(ticket.status)) {
+      secondary.push(ctl("转派 / 改期", "assign", { symbol: "calendar-cog" }));
     }
-    if (ticket.status === "assigned") controls.push(ctl("开始处理", "transition", { type: "primary", value: "working", symbol: "play" }));
-    if (ticket.status === "working") controls.push(ctl("填写现场记录", "work", { type: "primary", symbol: "clipboard-pen" }));
-    if (ticket.status === "review") {
-      controls.push(ctl("退回返工", "reason", { value: "working" }), ctl("验收通过", "transition", { type: "primary", value: "done", symbol: "check" }));
-    }
-    if (["assigned", "working"].includes(ticket.status)) controls.push(ctl("暂缓", "reason", { value: "paused" }));
-    if (ticket.status === "paused") controls.push(ctl("恢复处理", "transition", { value: ticket.resumeStatus || (ticket.owner ? "assigned" : "new"), type: "primary" }));
-    if (isOpen(ticket) && ticket.status !== "review") controls.push(ctl("取消工单", "reason", { value: "cancelled", type: "danger" }));
-    if (!isOpen(ticket)) controls.push(ctl("重新打开", "reason", { value: ticket.owner ? "assigned" : "new" }));
+    if (ticket.status === "review") secondary.push(ctl("退回返工", "reason", { value: "working", symbol: "undo-2" }));
+    if (["assigned", "working"].includes(ticket.status)) secondary.push(ctl("暂缓", "reason", { value: "paused", symbol: "pause" }));
+    if (isOpen(ticket) && ticket.status !== "review") secondary.push(ctl("取消工单", "reason", { value: "cancelled", type: "danger", symbol: "x-circle" }));
+    if (!isOpen(ticket)) secondary.push(ctl("重新打开", "reason", { value: ticket.owner ? "assigned" : "new", symbol: "rotate-ccw" }));
+    const menu = secondary.length ? '<details class="inline-menu ticket-menu"><summary class="btn">' +
+      icon("ellipsis") + '更多操作</summary><div>' + secondary.join("") + '</div></details>' : "";
     const draft = getDraft(id);
     const photos = (ticket.photos || []).filter((photo) => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo));
-    return title(ticket.title, ticket.id + " · " + ticket.type + " · " + ticket.source, controls.join("")) +
+    return '<div class="ticket-context">' + link("工单列表", url("tickets", phonePage ? { owner: tech } : {}), "text-btn", "arrow-left") +
+      '<span class="num">' + e(ticket.id) + '</span></div>' +
+      title(ticket.title, ticket.type + " · " + ticket.source, menu + ticketNextAction(ticket)) +
+      ticketProgress(ticket) +
       (ticket.offline ? callout("现场记录已保存在这台设备，联网后恢复提交。", "warn") : "") +
       (draft ? callout("这台设备有一份现场草稿，可以继续填写。") : "") +
       (ticket.followupNeeded && !db.tickets.some((item) => item.parent === id) ? callout("该巡检记录了异常，可在现场记录中开关联维修单。", "warn") : "") +
-      '<div class="grid"><div class="stack">' + panel("任务信息",
-      '<div class="actions">' + status(ticket) + " " + priorityTag(ticket) + " " + (isOverdue(ticket) ? pill("已逾期", "red") : "") + "</div>" +
-      details([
-        ["所属站点", site ? siteLink(site) : ""], ["执行人", e(ticket.owner)], ["计划日期", e(ticket.due)], ["登记日期", e(ticket.created)],
-        ["报修 / 作业描述", e(ticket.description)], ["关联来源", ticket.parent ? link(ticket.parent, url("ticket", { id: ticket.parent })) : e(ticket.planId)],
+      '<div class="grid ticket-columns"><div class="stack ticket-work">' + panel("任务信息",
+      '<p class="ticket-description">' + e(ticket.description) + '</p>' + details([
+        ["执行人", e(ticket.owner || "待分配")], ["计划日期", e(ticket.due || "待排期")], ["登记日期", e(ticket.created)],
         ["验收要求", ticket.review ? "负责人验收" : "现场确认即可"],
+        ["关联来源", ticket.parent ? link(ticket.parent, url("ticket", { id: ticket.parent })) : e(ticket.planId)],
       ])) + panel("现场记录", ticket.notes ? '<p style="white-space:pre-wrap">' + e(ticket.notes) + "</p>" +
         (ticket.results || []).map((inspection, index) => '<div class="line-item"><span>' + e(ticket.checks[index]) +
           "</span>" + pill(inspection, inspection === "异常" ? "orange" : "green") + "</div>").join("") +
         (photos.length ? '<div class="photo-grid">' + photos.map((photo, index) =>
           '<a href="' + photo + '" download="现场照片-' + (index + 1) + '.jpg"><img src="' + photo + '" alt="现场照片 ' + (index + 1) + '"></a>').join("") + "</div>" : "")
         : empty("现场处理结果将在此归档"), ticket.notes && ticket.checks.length ? ctl("开关联维修单", "followup", { symbol: "plus" }) : "") +
-      '</div><div class="stack">' + panel("到达站点", site ? details([
+      '</div><div class="ticket-site">' + panel("到达站点", site ? '<p class="ticket-site-link">' +
+        icon("map-pin") + siteLink(site) + '</p>' + details([
         ["区域与地址", e(site.address || site.region)], ["到达说明", e(site.access)], ["联系人", e(site.contact)],
         ["坐标", coordinates(site) ? site.lat + ", " + site.lng : "待补坐标"],
       ]) + '<div class="actions">' + navLink(site, true) +
         link("附近待办", url("map", { near: site.id, mode: "tasks" }), "btn", "map-pin") + "</div>" : empty("未找到站点")) +
-      panel("操作历史", timeline(ticket.log || [])) + '</div></div>';
+      '</div><div class="ticket-history">' + panel("操作历史", timeline(ticket.log || [])) + '</div></div>';
   },
 
   plans(params) {
@@ -299,34 +274,29 @@ const views = {
     const open = mine.filter(isOpen);
     const due = open.filter((ticket) => ticket.due === today);
     const late = open.filter(isOverdue);
+    const history = mine.filter((ticket) => !isOpen(ticket));
     const todayList = [...late, ...due];
-    const list = (tab === "done" ? mine.filter((ticket) => !isOpen(ticket)) : tab === "all" ? open : todayList)
-      .sort((a, b) => tab === "done" ? (b.completed || b.due).localeCompare(a.completed || a.due) : a.due.localeCompare(b.due));
-    const tabs = [["", "今日及逾期"], ["all", "全部待办"], ["done", "作业历史"]].map(([key, label]) =>
-      '<a class="tab' + (tab === key ? ' is-on" aria-current="page' : '') + '" href="' +
-      url("field", key ? { tab: key } : {}) + '">' + e(label) + "</a>").join("");
-    return '<section class="field-hero"><p>' + icon("calendar-days") + e(visitDate()) + '</p><h1>我的任务</h1>' +
-      '<dl class="field-counts"><div><dt>今日到期</dt><dd>' + fmt(due.length) + '</dd></div>' +
-      '<div><dt>已逾期</dt><dd>' + fmt(late.length) + '</dd></div></dl></section>' +
-      '<div class="field-controls"><label>' + icon("user-round") + filter("tech", "切换现场人员", options(people, tech)) + '</label>' +
-      link("施工任务", url("build"), "btn", "hard-hat") + '</div>' +
-      (!navigator.onLine ? callout("当前离线，可继续填写已加载的任务。照片与记录暂存在本机。", "warn") : "") +
-      '<nav class="field-tabs" aria-label="任务筛选">' + tabs + '</nav><div class="task-cards">' + (list.map((ticket) => {
-        const site = getSite(ticket.siteId);
-        const cta = ticket.status === "assigned"
-          ? btn("开始处理", "transition", { id: ticket.id, value: "working", type: "primary", symbol: "play" })
-          : ticket.status === "working" && !ticket.offline
-            ? btn("现场记录", "work", { id: ticket.id, type: "primary", symbol: "clipboard-pen" })
-            : link("任务详情", url("ticket", { id: ticket.id }), "btn");
-        return '<article class="panel task' + (isOverdue(ticket) ? ' is-late' : '') + '"><div class="field-task-meta"><span class="num">' + e(ticket.id) + '</span>' +
-          status(ticket) + (isOverdue(ticket) ? pill("逾期", "red") : "") + '</div><h2>' + ticketLink(ticket) + '</h2>' +
-          '<p class="field-site">' + icon("map-pin") + '<span>' + e(site?.name) + '</span></p>' +
-          '<p class="field-site">' + icon("calendar-days") + '<span>' + e(ticket.due || "待排期") + '</span></p>' +
-          (site?.access ? '<p class="field-access">' + e(site.access) + '</p>' : '') +
-          '<div class="actions">' + cta + (coordinates(site) ? navLink(site, true) : '') + '</div></article>';
-      }).join("") || '<section class="panel">' + '<div class="field-empty">' + icon(tab === "done" ? "history" : "calendar-check") +
+    const list = (tab === "done" ? [...history] : tab === "all" ? [...open] : todayList)
+      .sort((a, b) => tab === "done" ? (b.completed || b.due).localeCompare(a.completed || a.due) :
+        (a.due || "9999").localeCompare(b.due || "9999"));
+    const next = tab === "" ? list.find((ticket) =>
+      !ticket.offline && ["assigned", "working", "paused"].includes(ticket.status)) : null;
+    const remaining = next ? list.filter((ticket) => ticket !== next) : list;
+    const tabs = [["", "今日及逾期", todayList.length], ["all", "全部待办", open.length], ["done", "作业历史", history.length]]
+      .map(([key, label, count]) => '<a class="tab' + (tab === key ? ' is-on" aria-current="page' : '') +
+        '" href="' + url("field", key ? { tab: key } : {}) + '"><span>' + e(label) +
+        '</span><b class="num">' + fmt(count) + '</b></a>').join("");
+    const otherTasks = remaining.length ? '<div class="task-cards">' + remaining.map((ticket) => fieldTask(ticket)).join("") + '</div>' :
+      next ? "" : '<section class="panel field-empty">' + icon(tab === "done" ? "history" : "calendar-check") +
         empty(tab === "done" ? "暂无作业历史" : tab === "all" ? "你当前没有待办任务" : "今天没有待处理或逾期任务") +
-        (tab ? "" : link("查看全部待办", url("field", { tab: "all" }), "btn", "arrow-right")) + '</div></section>') + "</div>";
+        (tab ? "" : link("查看全部待办", url("field", { tab: "all" }), "btn", "arrow-right")) + '</section>';
+    return '<div class="field-heading"><div><p>' + icon("calendar-days") + '<span>' + e(visitDate()) +
+      '</span></p><h1>我的任务</h1></div><label class="field-owner">' + icon("user-round") +
+      filter("tech", "切换现场人员", options(people, tech)) + '</label></div>' +
+      (!navigator.onLine ? callout("当前离线，可继续填写已加载的任务。照片与记录暂存在本机。", "warn") : "") +
+      (next ? fieldTask(next, true) : "") +
+      '<div class="field-schedule"><h2>作业安排</h2>' + link("施工任务", url("build"), "text-btn", "hard-hat") +
+      '</div><nav class="field-tabs" aria-label="任务筛选">' + tabs + '</nav>' + otherTasks;
   },
 
   assets({ tab = "" }) {
@@ -379,6 +349,97 @@ const views = {
       '<div class="doc-layout"><article id="document" class="panel document"><p>正在加载产品需求文档…</p></article><aside id="doc-menu" class="panel doc-menu" aria-label="文档目录"></aside></div>';
   },
 };
+
+function overviewDispatch({ queue = "", work = "" }) {
+  const opened = db.tickets.filter(isOpen);
+  const queues = [
+    ["", "今天到期", opened.filter((ticket) => ticket.due === today), "today"],
+    ["late", "已逾期", opened.filter(isOverdue), "late"],
+    ["review", "待验收", opened.filter((ticket) => ticket.status === "review"), "review"],
+    ["new", "待派单", opened.filter((ticket) => ticket.status === "new"), "new"],
+  ];
+  const [selected, , entries, filterBy] = queues.find(([key]) => key === queue) || queues[0];
+  const visible = [...entries].sort((a, b) => {
+    const priority = { 紧急: 2, 高: 1 };
+    return (priority[b.priority] || 0) - (priority[a.priority] || 0) ||
+      (a.due || "9999").localeCompare(b.due || "9999");
+  }).slice(0, 6);
+  const current = visible.find((ticket) => ticket.id === work) || visible[0];
+  const queueTabs = queues.map(([key, label, items]) => '<a class="queue-tab" href="' +
+    url("overview", key ? { queue: key } : {}) + '" aria-controls="dispatch-console"' +
+    (key === selected ? ' aria-current="page"' : '') + '><span>' + e(label) + '</span><b class="num">' +
+    fmt(items.length) + '</b></a>').join("");
+  const queueList = visible.length ? visible.map((ticket) => {
+    const site = getSite(ticket.siteId);
+    return '<a class="queue-row" href="' + url("overview", { ...(selected ? { queue: selected } : {}), work: ticket.id }) +
+      '" aria-controls="dispatch-preview"' + (ticket === current ? ' aria-current="true"' : '') + '>' +
+      '<span class="queue-type' + (ticket.priority === "紧急" ? ' urgent' : '') + '">' +
+      icon(ticket.type === "定期巡检" ? "clipboard-check" : "wrench") + '</span>' +
+      '<span class="queue-description"><strong>' + e(ticket.title) + '</strong><small>' +
+      e(ticket.id + " · " + (site?.name || "")) + '</small></span>' + status(ticket) + icon("chevron-right") + '</a>';
+  }).join("") : '<div class="queue-empty">' + icon("check-circle-2") + empty("这里没有待处理工单") +
+    link("查看当前待办", url("tickets", { s: "open" }), "text-btn", "arrow-right") + '</div>';
+  const site = current && getSite(current.siteId);
+  const preview = current ? '<div class="dispatch-caption"><span class="num">' + e(current.id) + '</span>' +
+    status(current) + priorityTag(current) + '</div><h2>' + e(current.title) + '</h2>' +
+    (site ? '<p class="dispatch-location">' + icon("map-pin") + siteLink(site) + '</p>' : '') +
+    '<p class="dispatch-note">' + e(current.status === "review" ? current.notes || current.description : current.description) + '</p>' +
+    '<dl class="dispatch-facts"><div><dt>执行人</dt><dd>' + e(current.owner || "待分配") + '</dd></div>' +
+    '<div><dt>计划日期</dt><dd class="num">' + e(current.due || "待排期") + '</dd></div></dl>' +
+    '<div class="actions">' + ticketNextAction(current) +
+    link("工单详情", url("ticket", { id: current.id }), "btn", "arrow-up-right") + '</div>' :
+    '<div class="dispatch-empty">' + icon("clipboard-check") + '<p>当前队列已清空</p></div>';
+  return '<div class="dispatch-list"><div class="dispatch-list-head"><h2>调度队列</h2>' +
+    link("查看该组工单", url("tickets", { s: filterBy }), "text-btn", "arrow-up-right") + '</div>' +
+    '<nav class="queue-tabs" aria-label="调度队列">' + queueTabs + '</nav><div class="queue-list">' + queueList +
+    '</div></div><article id="dispatch-preview" class="dispatch-preview" aria-label="工单预览">' + preview + '</article>';
+}
+
+function ticketNextAction(ticket, field = false) {
+  const { id, status: stage } = ticket;
+  const options = { id, type: "primary" };
+  if (ticket.offline) return "";
+  switch (stage) {
+    case "new": return btn("安排派工", "assign", { ...options, symbol: "user-round-plus" });
+    case "assigned": return btn("开始处理", "transition", { ...options, value: "working", symbol: "play" });
+    case "working": return btn(field ? "现场记录" : "填写现场记录", "work", { ...options, symbol: "clipboard-pen" });
+    case "review": return field ? "" : btn("验收通过", "review-ticket", { ...options, symbol: "check" });
+    case "paused": return btn("恢复处理", "transition", {
+      ...options, value: ticket.resumeStatus || (ticket.owner ? "assigned" : "new"), symbol: "play",
+    });
+    default: return "";
+  }
+}
+
+function ticketProgress(ticket) {
+  const stages = [
+    ["new", "登记"], ["assigned", "派工"], ["working", "现场处理"],
+    ...(ticket.review ? [["review", "验收"]] : []), ["done", "完工"],
+  ];
+  const state = ticket.status === "paused" ? ticket.resumeStatus || (ticket.owner ? "assigned" : "new") : ticket.status;
+  const current = stages.findIndex(([stage]) => stage === state);
+  const steps = current < 0 ? "" : '<ol>' + stages.map(([, label], index) =>
+    '<li class="' + (index < current ? "complete" : index === current ? "current" : "") + '"' +
+    (index === current ? ' aria-current="step"' : '') + '><span class="step-point">' +
+    (index < current ? icon("check") : "") + '</span><span>' + e(label) + '</span></li>').join("") + '</ol>';
+  return '<section class="ticket-progress" aria-label="工单进度"><div class="ticket-progress-status">' +
+    status(ticket) + priorityTag(ticket) + (isOverdue(ticket) ? pill("已逾期", "red") : "") + '</div>' + steps + '</section>';
+}
+
+function fieldTask(ticket, featured = false) {
+  const site = getSite(ticket.siteId);
+  const nextAction = ticketNextAction(ticket, true);
+  const heading = featured ? '<p class="field-next-label">' + icon(ticket.status === "working" ? "clipboard-pen" : "route") +
+    (ticket.status === "working" ? "继续现场作业" : "下一项任务") + '</p>' : "";
+  return '<article class="panel task' + (featured ? ' field-featured' : '') + (isOverdue(ticket) ? ' is-late' : '') +
+    '">' + heading + '<div class="field-task-meta"><span class="num">' + e(ticket.id) + '</span>' + status(ticket) +
+    (isOverdue(ticket) ? pill("逾期", "red") : "") + '</div><h2>' + ticketLink(ticket) + '</h2>' +
+    (site ? '<p class="field-site">' + icon("map-pin") + '<span>' + e(site.name) + '</span></p>' : "") +
+    '<p class="field-site">' + icon("calendar-days") + '<span>' + e(ticket.due || "待排期") + '</span></p>' +
+    (site?.access && (featured || !nextAction) ? '<p class="field-access">' + e(site.access) + '</p>' : '') +
+    '<div class="actions">' + (nextAction || link("任务详情", url("ticket", { id: ticket.id }), "btn", "arrow-up-right")) +
+    (coordinates(site) ? navLink(site, true) : '') + '</div></article>';
+}
 
 function recordList(entries, message) {
   return entries.length ? '<div class="record-list">' + entries.map(([href, symbol, name, metadata, state, late]) =>

@@ -92,7 +92,8 @@ function openSiteForm(id) {
 }
 function openTicketForm(siteId, parentId = "") {
   const original = getTicket(parentId);
-  const body = field("关联站点", sitePicker(siteId)) +
+  const body = field("关联站点", sitePicker(siteId), true) +
+    '<div class="ticket-site-check field full" aria-live="polite" hidden></div>' +
     field("任务类型", select("type", options(ticketTypes, "故障维修"))) +
     field("工单标题", input("title", original ? original.title + " · 异常维修" : "", 'required maxlength="100"'), true) +
     field("优先级", select("priority", options(["普通", "高", "紧急"], original ? "高" : "普通"))) +
@@ -119,7 +120,26 @@ function openTicketForm(siteId, parentId = "") {
       return entry;
     });
     finish("工单已登记", url("ticket", { id: ticket.id }));
-  }, undefined, "创建工单");
+  }, (target) => {
+    const form = target.querySelector("#editor");
+    const siteInput = form.elements.siteId;
+    const summary = form.querySelector(".ticket-site-check");
+    const showSite = () => {
+      const site = getSite(siteInput.value.trim());
+      summary.hidden = !site;
+      if (!site) return;
+      const related = db.tickets.filter((ticket) => ticket.siteId === site.id && isOpen(ticket));
+      summary.innerHTML = '<div class="ticket-site-selected">' + icon("map-pin") + '<strong>' + e(site.name) +
+        '</strong>' + pill(site.state, site.state === "在管" ? "green" : "orange") + '</div>' +
+        (related.length ? '<p>该站点有 ' + fmt(related.length) + ' 张未结工单</p><div class="ticket-existing">' +
+          related.slice(0, 3).map((ticket) => ticketLink(ticket, "text-btn")).join("") +
+          (related.length > 3 ? link("全部关联工单", url("tickets", { site: site.id }), "text-btn", "arrow-up-right") : "") +
+          '</div>' : "");
+      drawIcons();
+    };
+    siteInput.addEventListener("input", showSite);
+    showSite();
+  }, "创建工单");
 }
 function openAssign(ids) {
   const items = ids.map(getTicket).filter(Boolean);
@@ -491,6 +511,16 @@ const actions = {
   followup(id) { const ticket = getTicket(id); if (ticket) openTicketForm(ticket.siteId, id); },
   assign(id) { openAssign([id]); },
   batch() { openAssign([...bulkSelection]); },
+  "review-ticket"(id) {
+    const ticket = getTicket(id);
+    if (!ticket || ticket.status !== "review") throw Error("当前工单状态已变化，请刷新后重试。");
+    showDialog("验收工单", '<div class="review-summary field full"><strong>' + e(ticket.title) +
+      '</strong><p>' + e(ticket.notes || "暂无现场处理记录") + '</p>' +
+      (ticket.photos?.length || ticket.results?.length ? link("查看完整现场记录", url("ticket", { id: ticket.id }), "text-btn", "arrow-up-right") : '') +
+      '</div>', () => actions.transition(id, "done"), (target) => {
+        target.querySelector(".review-summary a")?.addEventListener("click", () => dialog.close());
+      }, "确认验收");
+  },
   transition(id, target) {
     saveChange((next) => {
       const ticket = next.tickets.find((item) => item.id === id);

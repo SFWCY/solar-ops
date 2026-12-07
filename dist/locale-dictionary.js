@@ -826,4 +826,20 @@ Demo 闸门外停车，沿左侧步道到配电箱。|Demo: park outside the gat
 今天没有待处理或逾期任务|No tasks due today or overdue|ไม่มีงานครบกำหนดวันนี้หรือเกินกำหนด
 查看全部待办|View all open work|ดูงานค้างทั้งหมด
 更多操作|More actions|การทำงานเพิ่มเติม
+调度工作区|Dispatch workspace|พื้นที่จัดงาน
+工单预览|Work order preview|ตัวอย่างใบงาน
+当前队列已清空|This queue is clear|ไม่มีงานค้างในคิวนี้
+低库存型号|Low-stock items|รายการสต็อกต่ำ
+建设与服务|Construction and service|ก่อสร้างและบริการ
+工单进度|Work order progress|ความคืบหน้าใบงาน
+现场处理|On-site work|ดำเนินงานหน้างาน
+验收|Acceptance|ตรวจรับ
+下一项任务|Next task|งานถัดไป
+继续现场作业|Continue on-site work|ดำเนินงานหน้างานต่อ
+作业安排|Work schedule|ตารางงาน
+该站点有 {0} 张未结工单|{0} open work orders at this site|ไซต์นี้มีใบงานที่ยังเปิดอยู่ {0} รายการ
+验收工单|Review work order|ตรวจรับใบงาน
+确认验收|Confirm acceptance|ยืนยันการตรวจรับ
+查看完整现场记录|View full field record|ดูบันทึกหน้างานทั้งหมด
+暂无现场处理记录|No field record yet|ยังไม่มีบันทึกหน้างาน
 `;
