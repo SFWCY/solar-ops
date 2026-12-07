@@ -1,8 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildTeams,
   d,
   dayShift,
   defaultChecks,
+  emptyDatabase,
   migrateLifecycle,
   now,
   seedData,
@@ -18,10 +20,12 @@ export interface StaffMember {
 }
 
 export interface StaffDirectoryEntry {
+  id: string;
   name: string;
   roleLabel: string;
   team: string;
   username?: string;
+  legacy?: boolean;
 }
 import { useI18n } from "@/i18n";
 import { isOverdueTicket } from "@/lib/geo";
@@ -239,6 +243,106 @@ export async function uploadCompressedPhoto(
   return payload.url;
 }
 
+function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, base64] = dataUrl.split(",", 2);
+  const mimeMatch = header?.match(/^data:([^;]+);base64/i);
+  const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+  const binary = atob(base64 || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+async function uploadDataUrlPhoto(dataUrl: string, scope: "field" | "id_doc"): Promise<string> {
+  const blob = dataUrlToBlob(dataUrl);
+  const res = await apiFetch(`api/photos?scope=${encodeURIComponent(scope)}`, {
+    method: "POST",
+    headers: { "Content-Type": "image/jpeg" },
+    body: blob,
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || "离线照片上传失败，请稍后重试。");
+  }
+  const payload = (await res.json()) as { url: string };
+  return payload.url;
+}
+
+function replaceDataUrlInDb(target: OpsDatabase, oldUrl: string, newUrl: string) {
+  for (const tk of target.tickets) {
+    if (Array.isArray(tk.photos)) {
+      tk.photos = tk.photos.map((p) => (p === oldUrl ? newUrl : p));
+    }
+  }
+  for (const job of target.construction) {
+    if (job.survey?.docPhotos) {
+      for (const key of Object.keys(job.survey.docPhotos)) {
+        if (job.survey.docPhotos[key] === oldUrl) {
+          job.survey.docPhotos[key] = newUrl;
+        }
+      }
+    }
+    if (Array.isArray(job.entries)) {
+      for (const entry of job.entries) {
+        if (Array.isArray(entry.photos)) {
+          entry.photos = entry.photos.map((p) => (p === oldUrl ? newUrl : p));
+        }
+        if (entry.evidencePhotos) {
+          for (const key of Object.keys(entry.evidencePhotos)) {
+            entry.evidencePhotos[key] = entry.evidencePhotos[key].map((p) =>
+              p === oldUrl ? newUrl : p
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+async function materializeInlinePhotos(
+  snapshot: OpsDatabase,
+  onUploaded: (oldUrl: string, newUrl: string) => void
+): Promise<boolean> {
+  const pending: { url: string; scope: "field" | "id_doc" }[] = [];
+  const seen = new Set<string>();
+  const collect = (val: unknown, scope: "field" | "id_doc") => {
+    if (typeof val === "string" && val.trim().toLowerCase().startsWith("data:image/") && !seen.has(val)) {
+      seen.add(val);
+      pending.push({ url: val, scope });
+    }
+  };
+
+  for (const tk of snapshot.tickets) {
+    (tk.photos || []).forEach((p) => collect(p, "field"));
+  }
+  for (const job of snapshot.construction) {
+    if (job.survey?.docPhotos) {
+      for (const [key, val] of Object.entries(job.survey.docPhotos)) {
+        const scope = key === "idCopy" || key === "householdCopy" ? "id_doc" : "field";
+        collect(val, scope);
+      }
+    }
+    for (const entry of job.entries || []) {
+      (entry.photos || []).forEach((p) => collect(p, "field"));
+      if (entry.evidencePhotos) {
+        Object.values(entry.evidencePhotos).forEach((arr) =>
+          (arr || []).forEach((p) => collect(p, "field"))
+        );
+      }
+    }
+  }
+
+  if (pending.length === 0) return false;
+  for (const item of pending) {
+    const uploadedUrl = await uploadDataUrlPhoto(item.url, item.scope);
+    replaceDataUrlInDb(snapshot, item.url, uploadedUrl);
+    onUploaded(item.url, uploadedUrl);
+  }
+  return true;
+}
+
 export function computeStockBalance(db: OpsDatabase): Map<string, number> {
   const quantities = new Map<string, number>(db.skus.map((sku) => [sku.id, 0]));
   for (const movement of db.stockMoves) {
@@ -315,10 +419,18 @@ interface OpsContextValue {
   currentUser: PlatformUser | null;
   staffDirectory: StaffDirectoryEntry[];
   assignablePeople: string[];
+  availableTeams: string[];
+  canonicalPersonId: (personRef?: string) => string;
+  resolvePersonName: (personRef?: string) => string;
+  matchesPerson: (personRef?: string, targetRef?: string) => boolean;
   reloadStaff: () => Promise<void>;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
+  hasConflictBackup: boolean;
+  downloadConflictBackup: () => void;
+  clearConflictBackup: () => void;
   refreshFromServer: (silent?: boolean) => Promise<void>;
+  resetWorkspace: (mode?: "blank" | "uninitialized") => Promise<void>;
   tech: string;
   setTech: (next: string) => void;
   online: boolean;
@@ -369,9 +481,21 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     try {
       const raw = localStorage.getItem(pendingKey);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as { baseVersion?: number; db?: OpsDatabase };
+      const parsed = JSON.parse(raw) as {
+        baseVersion?: number;
+        baseGeneration?: number;
+        pendingId?: string;
+        initialize?: boolean;
+        db?: OpsDatabase;
+      };
       if (typeof parsed.baseVersion === "number" && parsed.db) {
-        return { baseVersion: parsed.baseVersion, db: migrateLifecycle(parsed.db) };
+        return {
+          baseVersion: parsed.baseVersion,
+          baseGeneration: typeof parsed.baseGeneration === "number" ? parsed.baseGeneration : 1,
+          pendingId: typeof parsed.pendingId === "string" ? parsed.pendingId : "",
+          initialize: Boolean(parsed.initialize),
+          db: migrateLifecycle(parsed.db),
+        };
       }
     } catch {
       // ignore corrupted pending queue
@@ -407,13 +531,26 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [hasConflictBackup, setHasConflictBackup] = useState<boolean>(() => {
+    if (!backupKey) return false;
+    try {
+      return Boolean(localStorage.getItem(backupKey));
+    } catch {
+      return false;
+    }
+  });
   const [modal, setModal] = useState<ModalState>({ type: "none" });
   const [toastMessage, setToastMessage] = useState<ToastMessage | null>(null);
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
 
   const dbRef = useRef<OpsDatabase>(db);
   const serverVersionRef = useRef<number>(initialPending?.baseVersion ?? 0);
+  const serverGenerationRef = useRef<number>(initialPending?.baseGeneration ?? 1);
   const pendingBaseVersionRef = useRef<number | null>(initialPending?.baseVersion ?? null);
+  const pendingBaseGenerationRef = useRef<number | null>(initialPending?.baseGeneration ?? null);
+  const pendingIdRef = useRef<string>(initialPending?.pendingId ?? "");
+  const pendingInitializeRef = useRef<boolean>(initialPending?.initialize ?? false);
+  const serverUninitializedRef = useRef<boolean>(false);
   const dirtySeqRef = useRef<number>(initialPending ? 1 : 0);
   const inFlightRef = useRef<boolean>(false);
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
@@ -447,9 +584,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   }, []);
 
   const applyRemoteDb = useCallback(
-    (remoteDb: OpsDatabase, version: number, updatedAt?: number) => {
+    (remoteDb: OpsDatabase, version: number, generation = serverGenerationRef.current, updatedAt?: number) => {
       const normalized = migrateLifecycle(remoteDb);
       serverVersionRef.current = version;
+      serverGenerationRef.current = generation;
       dbRef.current = normalized;
       setDb(normalized);
       try {
@@ -464,13 +602,39 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   );
 
   const persistPending = useCallback(
-    (baseVersion: number | null, snapshot: OpsDatabase) => {
+    (
+      baseVersion: number | null,
+      baseGeneration: number | null,
+      snapshot: OpsDatabase,
+      expectedPendingId: string,
+      initialize = false
+    ) => {
       if (!pendingKey) return;
       try {
         if (baseVersion === null) {
-          localStorage.removeItem(pendingKey);
+          const existingRaw = localStorage.getItem(pendingKey);
+          if (existingRaw) {
+            try {
+              const existing = JSON.parse(existingRaw) as { pendingId?: string };
+              if (existing.pendingId && expectedPendingId && existing.pendingId !== expectedPendingId) {
+                return;
+              }
+            } catch {
+              // overwrite/remove unparseable queue entry
+            }
+            localStorage.removeItem(pendingKey);
+          }
         } else {
-          localStorage.setItem(pendingKey, JSON.stringify({ baseVersion, db: snapshot }));
+          localStorage.setItem(
+            pendingKey,
+            JSON.stringify({
+              baseVersion,
+              baseGeneration: baseGeneration ?? serverGenerationRef.current,
+              pendingId: expectedPendingId,
+              initialize,
+              db: snapshot,
+            })
+          );
         }
       } catch {
         // ignore storage quota failure when synced
@@ -478,6 +642,61 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     },
     [pendingKey]
   );
+
+  const saveConflictBackupSnapshot = useCallback(
+    (reason: string, latestDb: OpsDatabase) => {
+      if (!backupKey) return;
+      try {
+        localStorage.setItem(
+          backupKey,
+          JSON.stringify({
+            savedAt: Date.now(),
+            reason,
+            conflictedDb: latestDb,
+          })
+        );
+        setHasConflictBackup(true);
+      } catch {
+        // ignore backup quota failure
+      }
+    },
+    [backupKey]
+  );
+
+  const downloadConflictBackup = useCallback(() => {
+    if (!backupKey) return;
+    try {
+      const raw = localStorage.getItem(backupKey);
+      if (!raw) {
+        showToast("当前没有待导出的冲突备份。");
+        setHasConflictBackup(false);
+        return;
+      }
+      const blob = new Blob([raw], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `solar-ops-conflict-backup-${Date.now()}.json`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast("已导出本地冲突备份 JSON，可用于核对或补录。");
+    } catch {
+      showToast("导出冲突备份失败，请检查浏览器权限。");
+    }
+  }, [backupKey, showToast]);
+
+  const clearConflictBackup = useCallback(() => {
+    if (!backupKey) return;
+    try {
+      localStorage.removeItem(backupKey);
+    } catch {
+      // ignore
+    }
+    setHasConflictBackup(false);
+    showToast("已清理本地冲突备份。");
+  }, [backupKey, showToast]);
 
   const flushPendingSync = useCallback(async () => {
     if (!accountName || inFlightRef.current || pendingBaseVersionRef.current === null) return;
@@ -494,57 +713,109 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           return;
         }
         const sentBaseVersion = pendingBaseVersionRef.current;
+        const sentBaseGeneration = pendingBaseGenerationRef.current ?? serverGenerationRef.current;
+        const sentPendingId = pendingIdRef.current;
+        const sentInitialize = pendingInitializeRef.current;
         const sentSeq = dirtySeqRef.current;
         const snapshot = structuredClone(dbRef.current);
+
+        try {
+          const uploadedAny = await materializeInlinePhotos(snapshot, (oldUrl, newUrl) => {
+            const latest = structuredClone(dbRef.current);
+            replaceDataUrlInDb(latest, oldUrl, newUrl);
+            dbRef.current = latest;
+            setDb(latest);
+            try {
+              localStorage.setItem(storageKey, JSON.stringify(latest));
+            } catch {
+              // ignore storage quota warning
+            }
+          });
+          if (uploadedAny) {
+            persistPending(sentBaseVersion, sentBaseGeneration, dbRef.current, sentPendingId, sentInitialize);
+          }
+        } catch {
+          setSyncStatus("offline");
+          return;
+        }
 
         const res = await apiFetch("api/state", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ baseVersion: sentBaseVersion, db: snapshot }),
+          body: JSON.stringify({
+            baseVersion: sentBaseVersion,
+            baseGeneration: sentBaseGeneration,
+            initialize: sentInitialize,
+            db: snapshot,
+          }),
         });
 
         if (res.ok) {
-          const payload = (await res.json()) as { version: number; updatedAt: number };
+          const payload = (await res.json()) as {
+            version: number;
+            generation?: number;
+            updatedAt: number;
+          };
           serverVersionRef.current = payload.version;
+          if (typeof payload.generation === "number") {
+            serverGenerationRef.current = payload.generation;
+          }
+          pendingInitializeRef.current = false;
+          serverUninitializedRef.current = false;
           setLastSyncedAt((payload.updatedAt || Math.floor(Date.now() / 1000)) * 1000);
           if (dirtySeqRef.current === sentSeq) {
             pendingBaseVersionRef.current = null;
-            persistPending(null, snapshot);
+            pendingBaseGenerationRef.current = null;
+            pendingIdRef.current = "";
+            persistPending(null, null, snapshot, sentPendingId, false);
             setSyncStatus("synced");
             return;
           }
           pendingBaseVersionRef.current = payload.version;
-          persistPending(payload.version, dbRef.current);
+          pendingBaseGenerationRef.current = serverGenerationRef.current;
+          persistPending(
+            payload.version,
+            serverGenerationRef.current,
+            dbRef.current,
+            sentPendingId,
+            false
+          );
           continue;
         }
 
         if (res.status === 409) {
           const conflict = (await res.json()) as {
+            error?: string;
             version: number;
+            generation?: number;
             initialized?: boolean;
             updatedAt?: number;
             db?: OpsDatabase | null;
           };
-          // Discard any stale queued edits immediately so subsequent snapshots cannot overwrite newer remote writes
+          const latestLocalDb = structuredClone(dbRef.current);
           pendingBaseVersionRef.current = null;
-          persistPending(null, snapshot);
-          if (backupKey) {
-            try {
-              localStorage.setItem(
-                backupKey,
-                JSON.stringify({ savedAt: Date.now(), conflictedDb: snapshot })
-              );
-            } catch {
-              // ignore backup quota failure
-            }
-          }
+          pendingBaseGenerationRef.current = null;
+          pendingInitializeRef.current = false;
+          pendingIdRef.current = "";
+          persistPending(null, null, latestLocalDb, sentPendingId, false);
+          saveConflictBackupSnapshot(conflict.error || "conflict", latestLocalDb);
+          const nextGen =
+            typeof conflict.generation === "number" ? conflict.generation : serverGenerationRef.current;
           if (conflict.db) {
-            applyRemoteDb(conflict.db, conflict.version, conflict.updatedAt);
+            serverUninitializedRef.current = false;
+            applyRemoteDb(conflict.db, conflict.version, nextGen, conflict.updatedAt);
           } else {
-            serverVersionRef.current = conflict.version;
+            serverUninitializedRef.current = conflict.initialized === false;
+            applyRemoteDb(emptyDatabase(), conflict.version, nextGen, conflict.updatedAt);
           }
           setSyncStatus("conflict");
-          showToast("其他设备已更新数据，已同步最新版本，请核对后重试。");
+          showToast(
+            conflict.error === "workspace_reset"
+              ? "工作区已被重置，未同步更改已保存至本地冲突备份。"
+              : conflict.error === "missing_photo_ref"
+                ? "部分照片尚未上传完成，已保留冲突备份并刷新最新数据。"
+                : "其他设备已更新数据，已保留本地冲突备份并同步最新版本。"
+          );
           return;
         }
 
@@ -556,7 +827,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     } finally {
       inFlightRef.current = false;
     }
-  }, [accountName, applyRemoteDb, backupKey, persistPending, showToast]);
+  }, [accountName, applyRemoteDb, persistPending, saveConflictBackupSnapshot, showToast, storageKey]);
 
   const hydratedRef = useRef(false);
   const modalTypeRef = useRef(modal.type);
@@ -584,12 +855,20 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         await flushPendingSync();
         if (pendingBaseVersionRef.current !== null) return;
       }
+      const reqSeq = dirtySeqRef.current;
+      const reqVer = serverVersionRef.current;
+      const reqGen = serverGenerationRef.current;
       try {
         if (silent && hydratedRef.current) {
           const verRes = await apiFetch("api/state/version");
           if (!verRes.ok) return;
-          const verInfo = (await verRes.json()) as { initialized: boolean; version: number };
-          if (verInfo.initialized && verInfo.version === serverVersionRef.current) {
+          const verInfo = (await verRes.json()) as {
+            initialized: boolean;
+            version: number;
+            generation?: number;
+          };
+          const verGen = typeof verInfo.generation === "number" ? verInfo.generation : 1;
+          if (verInfo.version === serverVersionRef.current && verGen === serverGenerationRef.current) {
             return;
           }
         }
@@ -598,21 +877,44 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         const data = (await res.json()) as {
           initialized: boolean;
           version: number;
+          generation?: number;
           updatedAt?: number;
           db?: OpsDatabase | null;
         };
+        if (dirtySeqRef.current !== reqSeq || pendingBaseVersionRef.current !== null || inFlightRef.current) {
+          return;
+        }
+        const dataGen = typeof data.generation === "number" ? data.generation : 1;
+        if (dataGen === reqGen && data.version < serverVersionRef.current && reqVer <= serverVersionRef.current) {
+          return;
+        }
         if (!data.initialized) {
-          const initial = seedData();
-          serverVersionRef.current = data.version;
-          dbRef.current = initial;
-          setDb(initial);
-          hydratedRef.current = true;
-          dirtySeqRef.current += 1;
-          pendingBaseVersionRef.current = data.version;
-          persistPending(data.version, initial);
-          await flushPendingSync();
+          serverUninitializedRef.current = true;
+          const isFirstEverBoot = data.version === 0 && dataGen === 1;
+          if (isFirstEverBoot) {
+            const initial = seedData();
+            const newPendingId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            serverVersionRef.current = data.version;
+            serverGenerationRef.current = dataGen;
+            dbRef.current = initial;
+            setDb(initial);
+            hydratedRef.current = true;
+            dirtySeqRef.current += 1;
+            pendingBaseVersionRef.current = data.version;
+            pendingBaseGenerationRef.current = dataGen;
+            pendingIdRef.current = newPendingId;
+            pendingInitializeRef.current = true;
+            persistPending(data.version, dataGen, initial, newPendingId, true);
+            await flushPendingSync();
+          } else {
+            applyRemoteDb(emptyDatabase(), data.version, dataGen, data.updatedAt);
+            hydratedRef.current = true;
+            setSyncStatus("synced");
+            if (!silent) showToast("当前工作区已重置为空白状态。");
+          }
         } else if (data.db) {
-          applyRemoteDb(data.db, data.version, data.updatedAt);
+          serverUninitializedRef.current = false;
+          applyRemoteDb(data.db, data.version, dataGen, data.updatedAt);
           hydratedRef.current = true;
           setSyncStatus("synced");
           if (!silent) showToast("已同步云端最新数据");
@@ -622,6 +924,35 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       }
     },
     [accountName, applyRemoteDb, flushPendingSync, persistPending, showToast]
+  );
+
+  const resetWorkspace = useCallback(
+    async (mode: "blank" | "uninitialized" = "blank") => {
+      if (!accountName) return;
+      const res = await apiFetch("api/state/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.message || "重置工作区失败。");
+      }
+      const payload = (await res.json()) as { version: number; generation: number };
+      const oldPendingId = pendingIdRef.current;
+      pendingBaseVersionRef.current = null;
+      pendingBaseGenerationRef.current = null;
+      pendingInitializeRef.current = false;
+      serverUninitializedRef.current = mode === "uninitialized";
+      pendingIdRef.current = "";
+      dirtySeqRef.current += 1;
+      persistPending(null, null, dbRef.current, oldPendingId, false);
+      applyRemoteDb(emptyDatabase(), payload.version, payload.generation);
+      hydratedRef.current = true;
+      setSyncStatus("synced");
+      showToast(mode === "blank" ? "已重置为空白生产工作区。" : "工作区已清空为未初始化状态。");
+    },
+    [accountName, applyRemoteDb, persistPending, showToast]
   );
 
   const saveChange = useCallback(
@@ -638,11 +969,20 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       dirtySeqRef.current += 1;
       if (pendingBaseVersionRef.current === null) {
         pendingBaseVersionRef.current = serverVersionRef.current;
+        pendingBaseGenerationRef.current = serverGenerationRef.current;
+        pendingInitializeRef.current = serverUninitializedRef.current;
+        pendingIdRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       }
       dbRef.current = base;
       setDb(base);
       if (accountName) {
-        persistPending(pendingBaseVersionRef.current, base);
+        persistPending(
+          pendingBaseVersionRef.current,
+          pendingBaseGenerationRef.current,
+          base,
+          pendingIdRef.current,
+          pendingInitializeRef.current
+        );
         void flushPendingSync();
       }
       return result;
@@ -796,16 +1136,22 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   // Sync cross-tab localStorage changes
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== storageKey || !event.newValue) return;
+      if (event.key === backupKey) {
+        setHasConflictBackup(Boolean(event.newValue));
+        return;
+      }
+      if (event.key !== storageKey || !event.newValue || pendingBaseVersionRef.current !== null) return;
       try {
-        setDb(migrateLifecycle(JSON.parse(event.newValue) as OpsDatabase));
+        const nextDb = migrateLifecycle(JSON.parse(event.newValue) as OpsDatabase);
+        dbRef.current = nextDb;
+        setDb(nextDb);
       } catch {
         // ignore
       }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [storageKey]);
+  }, [backupKey, storageKey]);
 
   // Resume offline records when online
   const resumeOffline = useCallback(() => {
@@ -879,9 +1225,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           const me = (await meRes.json()) as PlatformUser;
           setCurrentUser(me);
           if (me.role === "field") {
-            setTechState(me.displayName);
+            setTechState(me.username);
           } else {
-            setTechState((prev) => prev || me.displayName);
+            setTechState((prev) => prev || me.username);
           }
         }
       } catch {
@@ -941,39 +1287,116 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       dispatcher: "调度员",
       field: "现场工程",
     };
-    const map = new Map<string, StaffDirectoryEntry>();
+    const byId = new Map<string, StaffDirectoryEntry>();
+    const uniqueNameToUsername = new Map<string, string | null>();
     for (const s of staffList) {
       const name = (s.displayName || s.username).trim();
-      if (!name) continue;
-      map.set(name, {
+      byId.set(s.username, {
+        id: s.username,
         name,
         roleLabel: roleLabelMap[s.role] || "现场工程",
         team: s.team || "",
         username: s.username,
       });
+      if (!uniqueNameToUsername.has(name)) {
+        uniqueNameToUsername.set(name, s.username);
+      } else {
+        uniqueNameToUsername.set(name, null);
+      }
     }
+    const resolveToExisting = (ref: string) =>
+      byId.has(ref) || Boolean(uniqueNameToUsername.get(ref));
+
     for (const tk of db.tickets) {
-      if (tk.owner && !map.has(tk.owner)) {
-        map.set(tk.owner, { name: tk.owner, roleLabel: "历史指派人", team: "" });
+      if (tk.owner && !resolveToExisting(tk.owner)) {
+        byId.set(tk.owner, { id: tk.owner, name: tk.owner, roleLabel: "历史指派人", team: "", legacy: true });
       }
     }
     for (const s of db.sites) {
-      if (s.owner && !map.has(s.owner)) {
-        map.set(s.owner, { name: s.owner, roleLabel: "历史负责人", team: "" });
+      if (s.owner && !resolveToExisting(s.owner)) {
+        byId.set(s.owner, { id: s.owner, name: s.owner, roleLabel: "历史负责人", team: "", legacy: true });
       }
     }
     for (const pl of db.plans) {
-      if (pl.owner && !map.has(pl.owner)) {
-        map.set(pl.owner, { name: pl.owner, roleLabel: "历史负责人", team: "" });
+      if (pl.owner && !resolveToExisting(pl.owner)) {
+        byId.set(pl.owner, { id: pl.owner, name: pl.owner, roleLabel: "历史负责人", team: "", legacy: true });
       }
     }
-    return Array.from(map.values());
+    return Array.from(byId.values());
   }, [staffList, db.tickets, db.sites, db.plans]);
 
+  const { staffByIdMap, uniqueNameMap } = useMemo(() => {
+    const byId = new Map<string, StaffDirectoryEntry>();
+    const nameCounts = new Map<string, StaffDirectoryEntry[]>();
+    for (const entry of staffDirectory) {
+      byId.set(entry.id, entry);
+      if (entry.username) {
+        const list = nameCounts.get(entry.name) || [];
+        list.push(entry);
+        nameCounts.set(entry.name, list);
+      }
+    }
+    const uniqueNames = new Map<string, StaffDirectoryEntry>();
+    for (const [name, list] of nameCounts.entries()) {
+      if (list.length === 1) uniqueNames.set(name, list[0]);
+    }
+    return { staffByIdMap: byId, uniqueNameMap: uniqueNames };
+  }, [staffDirectory]);
+
+  const canonicalPersonId = useCallback(
+    (personRef?: string) => {
+      if (!personRef) return "";
+      return staffByIdMap.get(personRef)?.id || uniqueNameMap.get(personRef)?.id || personRef;
+    },
+    [staffByIdMap, uniqueNameMap]
+  );
+
+  const resolvePersonName = useCallback(
+    (personRef?: string) => {
+      if (!personRef) return "";
+      const byId = staffByIdMap.get(personRef);
+      if (byId) return byId.name;
+      const byUniqueName = uniqueNameMap.get(personRef);
+      if (byUniqueName) return byUniqueName.name;
+      return personRef;
+    },
+    [staffByIdMap, uniqueNameMap]
+  );
+
+  const matchesPerson = useCallback(
+    (personRef?: string, targetRef?: string) => {
+      if (!personRef || !targetRef) return false;
+      if (personRef === targetRef) return true;
+      return canonicalPersonId(personRef) === canonicalPersonId(targetRef);
+    },
+    [canonicalPersonId]
+  );
+
   const assignablePeople = useMemo(
-    () => staffDirectory.map((item) => item.name),
+    () => staffDirectory.map((item) => item.id),
     [staffDirectory]
   );
+
+  const availableTeams = useMemo(() => {
+    const set = new Set<string>(buildTeams);
+    for (const s of staffList) {
+      if (s.team?.trim()) set.add(s.team.trim());
+    }
+    for (const job of db.construction) {
+      if (job.team?.trim()) set.add(job.team.trim());
+    }
+    for (const mv of db.stockMoves) {
+      if (mv.team?.trim()) set.add(mv.team.trim());
+    }
+    return Array.from(set);
+  }, [staffList, db.construction, db.stockMoves]);
+
+  useEffect(() => {
+    if (staffList.length > 0 && tech && !staffByIdMap.has(tech)) {
+      const migrated = uniqueNameMap.get(tech);
+      if (migrated) setTechState(migrated.id);
+    }
+  }, [staffList.length, tech, staffByIdMap, uniqueNameMap]);
 
   useEffect(() => {
     if (!tech && assignablePeople.length > 0) {
@@ -993,11 +1416,19 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       currentUser,
       staffDirectory,
       assignablePeople,
+      availableTeams,
+      canonicalPersonId,
+      resolvePersonName,
+      matchesPerson,
       reloadStaff,
       syncStatus,
       lastSyncedAt,
+      hasConflictBackup,
+      downloadConflictBackup,
+      clearConflictBackup,
       refreshFromServer,
-      tech: tech || assignablePeople[0] || currentUser?.displayName || "",
+      resetWorkspace,
+      tech: tech || assignablePeople[0] || currentUser?.username || "",
       setTech,
       online,
       modal,
@@ -1029,10 +1460,18 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       currentUser,
       staffDirectory,
       assignablePeople,
+      availableTeams,
+      canonicalPersonId,
+      resolvePersonName,
+      matchesPerson,
       reloadStaff,
       syncStatus,
       lastSyncedAt,
+      hasConflictBackup,
+      downloadConflictBackup,
+      clearConflictBackup,
       refreshFromServer,
+      resetWorkspace,
       tech,
       setTech,
       online,
@@ -1064,4 +1503,22 @@ export function useOps(): OpsContextValue {
   const ctx = useContext(OpsContext);
   if (!ctx) throw new Error("useOps must be used within OpsProvider");
   return ctx;
+}
+
+export function useStaffOptions(): { value: string; label: string }[] {
+  const { staffDirectory } = useOps();
+  const { t } = useI18n();
+  return useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of staffDirectory) {
+      counts.set(entry.name, (counts.get(entry.name) || 0) + 1);
+    }
+    return staffDirectory.map((entry) => ({
+      value: entry.id,
+      label:
+        entry.username && (counts.get(entry.name) || 0) > 1
+          ? `${t(entry.name)} (@${entry.username})`
+          : t(entry.name),
+    }));
+  }, [staffDirectory, t]);
 }

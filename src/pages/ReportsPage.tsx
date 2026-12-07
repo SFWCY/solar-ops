@@ -31,7 +31,7 @@ const PIE_COLORS = ["#059669", "#0284C7", "#D97706", "#7C3AED", "#E11D48", "#647
 export const ReportsPage: React.FC = () => {
   const { navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite } = useOps();
+  const { db, getSite, resolvePersonName } = useOps();
 
   const [reportMonth, setReportMonth] = useState(today.slice(0, 7));
   const [reportSite, setReportSite] = useState("");
@@ -242,7 +242,9 @@ export const ReportsPage: React.FC = () => {
                       <td className="px-4 py-3">
                         <StatusBadge status={tk.status} />
                       </td>
-                      <td className="px-4 py-3 text-slate-700">{t(tk.owner) || "—"}</td>
+                      <td className="px-4 py-3 text-slate-700">
+                        {t(resolvePersonName(tk.owner)) || "—"}
+                      </td>
                       <td className="tabular-nums px-4 py-3 text-slate-700">{tk.completed || "—"}</td>
                     </tr>
                   ))}
@@ -279,7 +281,7 @@ export const ReportsPage: React.FC = () => {
                 <td className="border p-2">{tk.id}</td>
                 <td className="border p-2">{t(getSite(tk.siteId)?.name || "")}</td>
                 <td className="border p-2">{t(tk.title)}</td>
-                <td className="border p-2">{t(tk.owner) || "—"}</td>
+                <td className="border p-2">{t(resolvePersonName(tk.owner)) || "—"}</td>
                 <td className="border p-2">{tk.completed || "—"}</td>
               </tr>
             ))}

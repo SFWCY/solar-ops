@@ -13,7 +13,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const AssetsPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t } = useI18n();
-  const { db, getSite, setModal } = useOps();
+  const { db, getSite, resolvePersonName, setModal } = useOps();
 
   const tab = params.tab || "";
 
@@ -101,7 +101,9 @@ export const AssetsPage: React.FC = () => {
                             </button>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-slate-700">{t(item.actor)}</td>
+                        <td className="px-4 py-3 text-slate-700">
+                          {t(resolvePersonName(item.actor))}
+                        </td>
                         <td className="px-4 py-3 text-slate-600">{t(item.notes)}</td>
                       </tr>
                     );

@@ -13,7 +13,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const PlansPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal, generatePlans } = useOps();
+  const { db, getSite, resolvePersonName, setModal, generatePlans } = useOps();
 
   const isTemplate = params.tab === "templates";
   const selected = db.plans.filter(
@@ -159,7 +159,7 @@ export const PlansPage: React.FC = () => {
                           </td>
                           <td className="tabular-nums px-4 py-3 text-slate-800">{plan.date}</td>
                           <td className="px-4 py-3 text-slate-700">
-                            {t(plan.owner || "待派单")}
+                            {t(resolvePersonName(plan.owner) || "待派单")}
                           </td>
                           <td className="px-4 py-3">
                             <Badge tone={plan.active ? "emerald" : "slate"}>

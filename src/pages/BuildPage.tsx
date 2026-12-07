@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import { Camera, Map as MapIcon, Plus } from "lucide-react";
-import { buildStages, buildTeams } from "@/data/seed";
+import { buildStages } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { collectJobPhotoCount } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
@@ -27,7 +27,7 @@ const stageBarColors: Record<BadgeTone, string> = {
 export const BuildPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal } = useOps();
+  const { db, getSite, setModal, availableTeams } = useOps();
 
   const { q = "", phase = "", team = "", view = "" } = params;
 
@@ -135,7 +135,7 @@ export const BuildPage: React.FC = () => {
       {/* Team Summary Strip */}
       {!phonePage && (
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          {buildTeams.map((tm) => {
+          {availableTeams.map((tm) => {
             const teamJobs = db.construction.filter((j) => j.team === tm);
             const activeTeam = team === tm;
             const readyHandoff = teamJobs.filter((j) => j.stage === 5 && !j.handoff).length;
@@ -179,7 +179,7 @@ export const BuildPage: React.FC = () => {
             ariaLabel={t("安装大队")}
             options={[
               { value: "", label: t("所有安装大队") },
-              ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
+              ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
             ]}
           />
           <Select

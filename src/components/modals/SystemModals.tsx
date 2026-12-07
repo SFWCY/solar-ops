@@ -91,13 +91,96 @@ export const AlertsModal: React.FC = () => {
 };
 
 export const DemoInfoModal: React.FC = () => {
-  const { modal, closeModal } = useOps();
+  const {
+    modal,
+    closeModal,
+    currentUser,
+    hasConflictBackup,
+    downloadConflictBackup,
+    clearConflictBackup,
+    resetWorkspace,
+    showToast,
+  } = useOps();
   const { t } = useI18n();
+  const [confirmBlank, setConfirmBlank] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const isAdmin = currentUser?.role === "admin";
+
+  const handleResetBlank = async () => {
+    setResetBusy(true);
+    try {
+      await resetWorkspace("blank");
+      setConfirmBlank(false);
+      closeModal();
+    } catch (err) {
+      showToast((err as Error).message || "重置工作区失败。");
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   return (
-    <Dialog open={modal.type === "demo-info"} onOpenChange={(v) => !v && closeModal()} title={t("演示数据")} maxWidthClass="max-w-md">
-      <Callout>
-        {t("初始站点和工单为虚构演示数据。登录后新建勘查、施工照片、库存与工单修改会自动压缩并同步至服务端，支持手机与电脑端共享查看。")}
-      </Callout>
+    <Dialog
+      open={modal.type === "demo-info"}
+      onOpenChange={(v) => {
+        if (!v) {
+          setConfirmBlank(false);
+          closeModal();
+        }
+      }}
+      title={t("数据与备份")}
+      maxWidthClass="max-w-md"
+    >
+      <div className="space-y-4">
+        <Callout>
+          {t("初始站点和工单为虚构演示数据。登录后新建勘查、施工照片、库存与工单修改会自动压缩并同步至服务端，支持手机与电脑端共享查看。")}
+        </Callout>
+
+        {hasConflictBackup && (
+          <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[13px]">
+            <div className="font-semibold text-amber-900">{t("检测到本机冲突备份")}</div>
+            <p className="text-xs text-amber-800">
+              {t("由于多端并发修改或管理员重置工作区，系统已自动保留本机未上传的快照。可先下载核对后再清理。")}
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Button variant="secondary" size="sm" onClick={downloadConflictBackup}>
+                {t("下载冲突备份 JSON")}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={clearConflictBackup}>
+                {t("清除备份")}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {isAdmin && (
+          <div className="space-y-2 rounded-lg border border-slate-200 p-3 text-[13px]">
+            <div className="font-semibold text-slate-900">{t("生产环境切换")}</div>
+            <p className="text-xs text-slate-500">
+              {t("如需清空初始演示数据并从空白台账开始正式录入，可将工作区重置为空白状态。")}
+            </p>
+            {!confirmBlank ? (
+              <Button variant="secondary" size="sm" onClick={() => setConfirmBlank(true)}>
+                {t("重置为空白工作区")}
+              </Button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={resetBusy}
+                  onClick={() => void handleResetBlank()}
+                >
+                  {t("确认清空演示数据")}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setConfirmBlank(false)}>
+                  {t("取消")}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </Dialog>
   );
 };

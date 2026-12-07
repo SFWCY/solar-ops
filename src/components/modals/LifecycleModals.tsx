@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { LocateFixed, Upload, X } from "lucide-react";
 import {
   buildStages,
-  buildTeams,
   demoKits,
   makeService,
   now,
@@ -12,7 +11,7 @@ import {
 } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { useRouter } from "@/router/hash-router";
-import { computeStockBalance, nextId, uploadCompressedPhoto, useOps } from "@/store/ops-store";
+import { computeStockBalance, nextId, uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
 import type { Site, StockMoveLine } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
@@ -22,7 +21,7 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SurveyModal: React.FC = () => {
-  const { db, modal, closeModal, getBuild, getSite, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getBuild, getSite, availableTeams, saveChange, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -244,7 +243,7 @@ export const SurveyModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("待安排") },
-                ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
+                ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
               ]}
             />
           </FieldLabel>
@@ -379,7 +378,18 @@ export const SurveyModal: React.FC = () => {
 };
 
 export const StageModal: React.FC = () => {
-  const { modal, closeModal, getBuild, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
+  const {
+    modal,
+    closeModal,
+    getBuild,
+    tech,
+    currentUser,
+    availableTeams,
+    canonicalPersonId,
+    saveChange,
+    showToast,
+  } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
 
   const open = modal.type === "build-stage";
@@ -405,14 +415,14 @@ export const StageModal: React.FC = () => {
     setUploadingCount(0);
     if (!open || !job || !stage) return;
     setDate(current?.date || today);
-    setAuthor(current?.author || currentUser?.displayName || tech);
+    setAuthor(canonicalPersonId(current?.author) || currentUser?.username || tech);
     setNotes(current?.notes || "");
     setEvidence(current?.evidence || []);
     setEvidencePhotos(current?.evidencePhotos ? structuredClone(current.evidencePhotos) : {});
     setPhotos(current?.photos || []);
     setSample(Boolean(current?.sample));
     setError("");
-  }, [open, job, stage, current, currentUser, tech]);
+  }, [open, job, stage, current, currentUser, tech, canonicalPersonId]);
 
   if (!open || !job || !stage) return null;
 
@@ -532,7 +542,10 @@ export const StageModal: React.FC = () => {
               value={author}
               onValueChange={setAuthor}
               triggerClassName="w-full"
-              options={[...assignablePeople, ...buildTeams].map((p) => ({ value: p, label: t(p) }))}
+              options={[
+                ...staffOptions,
+                ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
+              ]}
             />
           </FieldLabel>
           <FieldLabel label={t("施工说明")} required className="sm:col-span-2">
@@ -667,6 +680,7 @@ export const StageModal: React.FC = () => {
 
 export const HandoffModal: React.FC = () => {
   const { modal, closeModal, getBuild, assignablePeople, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -726,7 +740,7 @@ export const HandoffModal: React.FC = () => {
               value={owner}
               onValueChange={setOwner}
               triggerClassName="w-full"
-              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+              options={staffOptions}
             />
           </FieldLabel>
           <FieldLabel label={t("服务开始日期")} required>
@@ -928,7 +942,8 @@ export const SkuModal: React.FC = () => {
 };
 
 export const StockReceiveModal: React.FC = () => {
-  const { db, modal, closeModal, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, tech, currentUser, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -936,7 +951,7 @@ export const StockReceiveModal: React.FC = () => {
   const [sku, setSku] = useState("");
   const [qty, setQty] = useState("");
   const [date, setDate] = useState(today);
-  const [operator, setOperator] = useState(currentUser?.displayName || tech);
+  const [operator, setOperator] = useState(currentUser?.username || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
 
@@ -945,7 +960,7 @@ export const StockReceiveModal: React.FC = () => {
     setSku(modal.skuId || db.skus[0]?.id || "");
     setQty("");
     setDate(today);
-    setOperator(currentUser?.displayName || tech);
+    setOperator(currentUser?.username || tech);
     setNotes("");
     setError("");
   }, [open, modal, db.skus, currentUser, tech]);
@@ -1015,7 +1030,7 @@ export const StockReceiveModal: React.FC = () => {
               value={operator}
               onValueChange={setOperator}
               triggerClassName="w-full"
-              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+              options={staffOptions}
             />
           </FieldLabel>
           <FieldLabel label={t("批次或备注")} className="sm:col-span-2">
@@ -1037,7 +1052,8 @@ export const StockReceiveModal: React.FC = () => {
 };
 
 export const StockIssueModal: React.FC = () => {
-  const { db, modal, closeModal, stockBalance, tech, currentUser, assignablePeople, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, stockBalance, tech, currentUser, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t, fmt } = useI18n();
 
   const open = modal.type === "stock-issue";
@@ -1045,7 +1061,7 @@ export const StockIssueModal: React.FC = () => {
   const team = open ? modal.team : "";
 
   const [outDate, setOutDate] = useState(today);
-  const [operator, setOperator] = useState(currentUser?.displayName || tech);
+  const [operator, setOperator] = useState(currentUser?.username || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
   const initialBatchRef = useRef<{ siteId: string; kitId: string }[]>([]);
@@ -1064,7 +1080,7 @@ export const StockIssueModal: React.FC = () => {
   useEffect(() => {
     if (open) {
       setOutDate(today);
-      setOperator(currentUser?.displayName || tech);
+      setOperator(currentUser?.username || tech);
       setNotes("");
       setError("");
       const curIssued = new Set(
@@ -1215,7 +1231,7 @@ export const StockIssueModal: React.FC = () => {
                 value={operator}
                 onValueChange={setOperator}
                 triggerClassName="w-full"
-                options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+                options={staffOptions}
               />
             </FieldLabel>
             <FieldLabel label={t("备注")} className="sm:col-span-2">

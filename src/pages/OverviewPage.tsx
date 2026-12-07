@@ -45,7 +45,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const OverviewPage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt, visitDate } = useI18n();
-  const { db, reminders, stockAlerts, setModal, transitionTicket } = useOps();
+  const { db, reminders, stockAlerts, resolvePersonName, setModal, transitionTicket } = useOps();
 
   const queueKey = params.queue || "";
   const workId = params.work || "";
@@ -573,7 +573,7 @@ export const OverviewPage: React.FC = () => {
                   <div>
                     <dt className="text-[11.5px] text-slate-500">{t("执行人")}</dt>
                     <dd className="mt-0.5 text-[13px] font-medium text-slate-900">
-                      {t(currentTicket.owner || "待分配")}
+                      {t(resolvePersonName(currentTicket.owner) || "待分配")}
                     </dd>
                   </div>
                   <div>

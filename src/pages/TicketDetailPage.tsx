@@ -35,7 +35,7 @@ import {
 export const TicketDetailPage: React.FC = () => {
   const { params, phonePage, navigate } = useRouter();
   const { t } = useI18n();
-  const { db, tech, getTicket, getSite, getDraft, setModal, transitionTicket } = useOps();
+  const { db, tech, resolvePersonName, getTicket, getSite, getDraft, setModal, transitionTicket } = useOps();
 
   const ticket = getTicket(params.id);
   if (!ticket) {
@@ -285,7 +285,9 @@ export const TicketDetailPage: React.FC = () => {
               <dl className="grid grid-cols-2 gap-4 text-[13px]">
                 <div>
                   <dt className="text-xs text-slate-500">{t("执行人")}</dt>
-                  <dd className="mt-0.5 font-medium text-slate-900">{t(ticket.owner || "待分配")}</dd>
+                  <dd className="mt-0.5 font-medium text-slate-900">
+                    {t(resolvePersonName(ticket.owner) || "待分配")}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-xs text-slate-500">{t("计划日期")}</dt>

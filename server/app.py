@@ -395,29 +395,101 @@ def logout():
 # ---- Multi-device State Sync API ----
 
 
-def cleanup_orphan_photos(sdb, payload_text, grace_seconds=86400):
-    referenced = set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", payload_text or ""))
+def _empty_workspace_dict():
+    return {
+        "sites": [],
+        "tickets": [],
+        "plans": [],
+        "templates": [
+            {
+                "id": "TP-01",
+                "name": "光伏站点标准巡检",
+                "type": "定期巡检",
+                "items": ["检查支架、外观和接线状态", "检查逆变器和发电读数", "完成并现场签认"],
+            },
+            {
+                "id": "TP-02",
+                "name": "组件清洗",
+                "type": "组件清洗",
+                "items": ["确认作业条件与现场防护", "清洗组件表面", "检查清洗后组件及现场"],
+            },
+        ],
+        "parts": [],
+        "replacements": [],
+        "construction": [],
+        "skus": [],
+        "stockMoves": [],
+        "lifecycleVersion": 2,
+    }
+
+
+def _has_inline_id_doc(db_obj):
+    construction = db_obj.get("construction")
+    if not isinstance(construction, list):
+        return False
+    for job in construction:
+        if not isinstance(job, dict):
+            continue
+        survey = job.get("survey")
+        if not isinstance(survey, dict):
+            continue
+        doc_photos = survey.get("docPhotos")
+        if not isinstance(doc_photos, dict):
+            continue
+        for key in ("idCopy", "householdCopy"):
+            val = doc_photos.get(key)
+            if isinstance(val, str) and val.strip().lower().startswith("data:image/"):
+                return True
+            if isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, str) and entry.strip().lower().startswith("data:image/"):
+                        return True
+    return False
+
+
+def _find_missing_photo_refs(sdb, payload_text):
+    referenced = sorted(set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", payload_text or "")))
+    if not referenced:
+        return []
+    present = set()
+    for start in range(0, len(referenced), 400):
+        chunk = referenced[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = sdb.execute(
+            f"SELECT photo_id FROM photos WHERE photo_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        present.update(r["photo_id"] for r in rows)
+    return [pid for pid in referenced if pid not in present]
+
+
+def cleanup_orphan_photos(sdb, grace_seconds=86400):
     cutoff = int(time.time()) - max(0, int(grace_seconds))
-    rows = sdb.execute(
-        "SELECT photo_id FROM photos WHERE created_at <= ?", (cutoff,)
-    ).fetchall()
-    orphans = [row["photo_id"] for row in rows if row["photo_id"] not in referenced]
-    if not orphans:
-        return 0
-    for pid in orphans:
-        try:
-            (UPLOAD_DIR / f"{pid}.jpg").unlink()
-        except FileNotFoundError:
-            pass
+    orphans = []
     sdb.execute("BEGIN IMMEDIATE")
     try:
-        for pid in orphans:
-            sdb.execute("DELETE FROM photos WHERE photo_id=?", (pid,))
+        row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
+        latest_payload = row["payload"] if row else ""
+        referenced = set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", latest_payload or ""))
+        rows = sdb.execute(
+            "SELECT photo_id FROM photos WHERE created_at <= ?", (cutoff,)
+        ).fetchall()
+        orphans = [r["photo_id"] for r in rows if r["photo_id"] not in referenced]
+        if orphans:
+            for start in range(0, len(orphans), 400):
+                chunk = orphans[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                sdb.execute(f"DELETE FROM photos WHERE photo_id IN ({placeholders})", chunk)
         sdb.execute("COMMIT")
     except Exception:
         if sdb.in_transaction:
             sdb.execute("ROLLBACK")
         raise
+    for pid in orphans:
+        try:
+            (UPLOAD_DIR / f"{pid}.jpg").unlink()
+        except FileNotFoundError:
+            pass
     return len(orphans)
 
 
@@ -497,26 +569,52 @@ def put_state():
     except Exception:
         return jsonify({"error": "invalid_json"}), 400
     base_version = body.get("baseVersion")
+    base_generation = body.get("baseGeneration")
+    initialize = bool(body.get("initialize"))
     db_obj = body.get("db")
     if (
         not isinstance(base_version, int)
         or base_version < 0
+        or (base_generation is not None and (not isinstance(base_generation, int) or base_generation < 1))
         or not isinstance(db_obj, dict)
         or not isinstance(db_obj.get("sites"), list)
         or not isinstance(db_obj.get("tickets"), list)
     ):
         return jsonify({"error": "invalid_payload"}), 400
+    if _has_inline_id_doc(db_obj):
+        return (
+            jsonify(
+                {
+                    "error": "inline_id_doc_forbidden",
+                    "message": "身份证/户口本敏感证件照片必须通过受控附件接口上传。",
+                }
+            ),
+            400,
+        )
 
     payload_text = json.dumps(db_obj, ensure_ascii=False, separators=(",", ":"))
     now_ts = int(time.time())
     sdb = state_db_conn()
     sdb.execute("BEGIN IMMEDIATE")
     try:
+        missing_photos = _find_missing_photo_refs(sdb, payload_text)
+        if missing_photos:
+            sdb.execute("ROLLBACK")
+            return (
+                jsonify(
+                    {
+                        "error": "missing_photo_ref",
+                        "missing": missing_photos,
+                        "message": "部分引用照片尚未完成上传或已被清理，请重新上传后再保存。",
+                    }
+                ),
+                409,
+            )
         row = sdb.execute(
             "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
         ).fetchone()
         if row is None:
-            if base_version != 0:
+            if base_version != 0 or (base_generation is not None and base_generation != 1):
                 sdb.execute("ROLLBACK")
                 return jsonify({"error": "uninitialized", "version": 0, "generation": 1}), 409
             new_version = 1
@@ -526,6 +624,38 @@ def put_state():
                 (new_version, generation, payload_text, now_ts, user["username"]),
             )
             sdb.execute("COMMIT")
+        elif base_generation is not None and row["generation"] != base_generation:
+            sdb.execute("ROLLBACK")
+            return (
+                jsonify(
+                    {
+                        "error": "conflict",
+                        "version": row["version"],
+                        "generation": row["generation"],
+                        "initialized": bool(row["payload"]),
+                        "updatedAt": row["updated_at"],
+                        "updatedBy": row["updated_by"],
+                        "db": json.loads(row["payload"]) if row["payload"] else None,
+                    }
+                ),
+                409,
+            )
+        elif row["payload"] == "" and not initialize:
+            sdb.execute("ROLLBACK")
+            return (
+                jsonify(
+                    {
+                        "error": "workspace_reset",
+                        "version": row["version"],
+                        "generation": row["generation"],
+                        "initialized": False,
+                        "updatedAt": row["updated_at"],
+                        "updatedBy": row["updated_by"],
+                        "db": None,
+                    }
+                ),
+                409,
+            )
         elif row["version"] != base_version:
             sdb.execute("ROLLBACK")
             return (
@@ -558,7 +688,7 @@ def put_state():
     if now_ts - _last_cleanup_ts >= 300:
         _last_cleanup_ts = now_ts
         try:
-            cleanup_orphan_photos(sdb, payload_text, grace_seconds=86400)
+            cleanup_orphan_photos(sdb, grace_seconds=86400)
         except Exception:
             pass
 
@@ -579,6 +709,13 @@ def reset_state():
         return err
     if not verify_api_csrf():
         return jsonify({"error": "csrf_failed"}), 403
+    body = request.get_json(silent=True) or {}
+    mode = str(body.get("mode", "blank")).strip()
+    if mode not in {"blank", "uninitialized"}:
+        return jsonify({"error": "invalid_reset_mode"}), 400
+    next_payload = "" if mode == "uninitialized" else json.dumps(
+        _empty_workspace_dict(), ensure_ascii=False, separators=(",", ":")
+    )
     now_ts = int(time.time())
     sdb = state_db_conn()
     sdb.execute("BEGIN IMMEDIATE")
@@ -588,22 +725,30 @@ def reset_state():
             new_version = 1
             new_generation = 2
             sdb.execute(
-                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, '', ?, ?)",
-                (new_version, new_generation, now_ts, user["username"]),
+                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, ?, ?, ?)",
+                (new_version, new_generation, next_payload, now_ts, user["username"]),
             )
         else:
             new_version = row["version"] + 1
             new_generation = row["generation"] + 1
             sdb.execute(
-                "UPDATE workspace_state SET version=?, generation=?, payload='', updated_at=?, updated_by=? WHERE id=1",
-                (new_version, new_generation, now_ts, user["username"]),
+                "UPDATE workspace_state SET version=?, generation=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
+                (new_version, new_generation, next_payload, now_ts, user["username"]),
             )
         sdb.execute("COMMIT")
     except Exception:
         if sdb.in_transaction:
             sdb.execute("ROLLBACK")
         raise
-    return jsonify({"ok": True, "version": new_version, "generation": new_generation})
+    return jsonify(
+        {
+            "ok": True,
+            "mode": mode,
+            "initialized": bool(next_payload),
+            "version": new_version,
+            "generation": new_generation,
+        }
+    )
 
 
 # ---- Compressed-Only Photo Storage API ----
@@ -677,7 +822,9 @@ def serve_photo(photo_id):
     meta = sdb.execute(
         "SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)
     ).fetchone()
-    scope = meta["scope"] if meta else "field"
+    if meta is None:
+        return jsonify({"error": "unclassified_photo", "message": "照片未完成安全分类登记，禁止访问。"}), 403
+    scope = meta["scope"]
     if scope == "id_doc":
         if user["role"] not in {"admin", "dispatcher"} and meta["uploaded_by"] != user["username"]:
             return jsonify({"error": "forbidden_doc", "message": "无权查看证件附件。"}), 403
@@ -710,9 +857,7 @@ def trigger_photo_cleanup():
     if not isinstance(grace_seconds, int) or grace_seconds < 0:
         return jsonify({"error": "invalid_grace_seconds"}), 400
     sdb = state_db_conn()
-    row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
-    payload_text = row["payload"] if row else ""
-    removed = cleanup_orphan_photos(sdb, payload_text, grace_seconds=grace_seconds)
+    removed = cleanup_orphan_photos(sdb, grace_seconds=grace_seconds)
     return jsonify({"removed": removed})
 
 

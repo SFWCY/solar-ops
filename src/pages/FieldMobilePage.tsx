@@ -18,7 +18,7 @@ import { today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOpenTicket, isOverdueTicket } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
-import { useOps } from "@/store/ops-store";
+import { useOps, useStaffOptions } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/types/ops";
 import { Badge, StatusBadge } from "@/components/ui/Badge";
@@ -31,13 +31,14 @@ import { SegmentedTabs } from "@/components/ui/Tabs";
 export const FieldMobilePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { t, fmt, visitDate } = useI18n();
-  const { db, tech, setTech, currentUser, assignablePeople, online, getSite, setModal, transitionTicket } = useOps();
+  const { db, tech, setTech, currentUser, matchesPerson, online, getSite, setModal, transitionTicket } = useOps();
+  const staffOptions = useStaffOptions();
   const isFieldOnly = currentUser?.role === "field";
-  const activePerson = isFieldOnly ? currentUser.displayName : tech;
+  const activePerson = isFieldOnly ? currentUser.username : tech;
 
   const tab = params.tab || "";
 
-  const mine = db.tickets.filter((tk) => tk.owner === activePerson);
+  const mine = db.tickets.filter((tk) => matchesPerson(tk.owner, activePerson));
   const open = mine.filter(isOpenTicket);
   const due = open.filter((tk) => tk.due === today);
   const late = open.filter(isOverdueTicket);
@@ -216,7 +217,7 @@ export const FieldMobilePage: React.FC = () => {
             ariaLabel={t("切换现场人员")}
             prefixIcon={<UserRound className="h-3.5 w-3.5 text-slate-500" />}
             triggerClassName="h-9 min-w-[100px]"
-            options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+            options={staffOptions}
           />
         )}
       </div>

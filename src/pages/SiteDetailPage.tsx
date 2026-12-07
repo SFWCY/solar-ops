@@ -12,7 +12,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const SiteDetailPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, getBuild, setModal } = useOps();
+  const { db, getSite, getBuild, resolvePersonName, setModal } = useOps();
 
   const site = getSite(params.id);
   if (!site) {
@@ -95,7 +95,7 @@ export const SiteDetailPage: React.FC = () => {
             </div>
             <div>
               <dt className="text-xs text-slate-500">{t("运维负责人")}</dt>
-              <dd className="mt-1 font-medium text-slate-900">{t(site.owner) || "—"}</dd>
+              <dd className="mt-1 font-medium text-slate-900">{t(resolvePersonName(site.owner)) || "—"}</dd>
             </div>
             <div>
               <dt className="text-xs text-slate-500">{t("安装日期")}</dt>

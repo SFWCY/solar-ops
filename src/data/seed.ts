@@ -466,6 +466,29 @@ export function seedData(): OpsDatabase {
   };
 }
 
+export function emptyDatabase(): OpsDatabase {
+  return {
+    sites: [],
+    tickets: [],
+    plans: [],
+    templates: [
+      { id: "TP-01", name: "光伏站点标准巡检", type: "定期巡检", items: [...defaultChecks] },
+      {
+        id: "TP-02",
+        name: "组件清洗",
+        type: "组件清洗",
+        items: ["确认作业条件与现场防护", "清洗组件表面", "检查清洗后组件及现场"],
+      },
+    ],
+    parts: [],
+    replacements: [],
+    construction: [],
+    skus: [],
+    stockMoves: [],
+    lifecycleVersion: 2,
+  };
+}
+
 export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
   data.sites = data.sites || [];
   data.tickets = data.tickets || [];

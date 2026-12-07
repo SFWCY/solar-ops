@@ -12,7 +12,7 @@ import { statusLabels, ticketTypes, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { isOpenTicket, isOverdueTicket } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
-import { useOps } from "@/store/ops-store";
+import { useOps, useStaffOptions } from "@/store/ops-store";
 import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, PageHeader } from "@/components/ui/Card";
@@ -27,13 +27,15 @@ export const TicketsPage: React.FC = () => {
   const { t, fmt } = useI18n();
   const {
     db,
-    assignablePeople,
+    resolvePersonName,
+    matchesPerson,
     getSite,
     setModal,
     bulkSelection,
     toggleBulkTicket,
     clearBulkSelection,
   } = useOps();
+  const staffOptions = useStaffOptions();
 
   const { s = "", t: typeFilter = "", q = "", owner = "", site = "" } = params;
   const [sortBy, setSortBy] = useState<"default" | "due" | "priority">("default");
@@ -75,7 +77,7 @@ export const TicketsPage: React.FC = () => {
               ? isOpenTicket(ticket) && ticket.due === today
               : ticket.status === s);
       const typeMatch = !typeFilter || ticket.type === typeFilter;
-      const ownerMatch = !owner || ticket.owner === owner;
+      const ownerMatch = !owner || matchesPerson(ticket.owner, owner);
       const siteMatch = !site || ticket.siteId === site;
       const siteName = getSite(ticket.siteId)?.name || "";
       const queryMatch =
@@ -167,7 +169,7 @@ export const TicketsPage: React.FC = () => {
             ariaLabel={t("筛选执行人")}
             options={[
               { value: "", label: t("全部执行人") },
-              ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
+              ...staffOptions,
             ]}
           />
 
@@ -306,7 +308,9 @@ export const TicketsPage: React.FC = () => {
                           </Badge>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-slate-700">{t(ticket.owner || "待分配")}</td>
+                      <td className="px-4 py-3 text-slate-700">
+                        {t(resolvePersonName(ticket.owner) || "待分配")}
+                      </td>
                       <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1">
                           {["new", "assigned", "paused"].includes(ticket.status) && (

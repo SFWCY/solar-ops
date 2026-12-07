@@ -1,6 +1,6 @@
 import React from "react";
 import { PackagePlus, Plus } from "lucide-react";
-import { buildTeams, demoKits, thailand, today, validDate } from "@/data/seed";
+import { demoKits, thailand, today, validDate } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
@@ -15,7 +15,7 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const WarehousePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { lang, t, fmt } = useI18n();
-  const { db, stockBalance, stockAlerts, getSite, setModal } = useOps();
+  const { db, stockBalance, stockAlerts, availableTeams, resolvePersonName, getSite, setModal } = useOps();
 
   const tab = params.tab || "plan";
   const chosenDate = validDate(params.date || "") ? params.date : today;
@@ -152,7 +152,7 @@ export const WarehousePage: React.FC = () => {
                   triggerClassName="w-full"
                   options={[
                     { value: "", label: t("全部安装大队") },
-                    ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
+                    ...availableTeams.map((tm) => ({ value: tm, label: t(tm) })),
                   ]}
                 />
               </FieldLabel>
@@ -451,7 +451,7 @@ export const WarehousePage: React.FC = () => {
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <div className="text-slate-900">{t(move.operator)}</div>
+                      <div className="text-slate-900">{t(resolvePersonName(move.operator))}</div>
                       <div className="text-xs text-slate-500">{t(move.notes)}</div>
                     </td>
                   </tr>

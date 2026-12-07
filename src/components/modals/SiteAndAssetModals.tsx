@@ -4,7 +4,7 @@ import { d, siteTypes, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { downloadSiteTemplate, parseSiteImportFile } from "@/lib/excel";
 import { useRouter } from "@/router/hash-router";
-import { nextId, useOps } from "@/store/ops-store";
+import { nextId, useOps, useStaffOptions } from "@/store/ops-store";
 import type { Site, SiteState } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
@@ -14,7 +14,8 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SiteFormModal: React.FC = () => {
-  const { modal, closeModal, getSite, assignablePeople, saveChange, showToast } = useOps();
+  const { modal, closeModal, getSite, canonicalPersonId, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -42,7 +43,7 @@ export const SiteFormModal: React.FC = () => {
     setRegion(site?.region || "");
     setType(site?.type || siteTypes[0]);
     setCapacity(site ? String(site.capacity) : "");
-    setOwner(site?.owner || "");
+    setOwner(canonicalPersonId(site?.owner));
     setState(site?.state || "在管");
     setDate(site?.date || "");
     setContact(site?.contact || "");
@@ -167,7 +168,7 @@ export const SiteFormModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("未分配") },
-                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
+                ...staffOptions,
               ]}
             />
           </FieldLabel>
@@ -482,7 +483,8 @@ export const EquipmentModal: React.FC = () => {
 };
 
 export const PartModal: React.FC = () => {
-  const { db, modal, closeModal, getSite, getTicket, tech, assignablePeople, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getSite, getTicket, tech, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const open = modal.type === "part";
 
@@ -600,7 +602,7 @@ export const PartModal: React.FC = () => {
               value={actor}
               onValueChange={setActor}
               triggerClassName="w-full"
-              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+              options={staffOptions}
             />
           </FieldLabel>
           <FieldLabel label={t("说明")} className="sm:col-span-2">
@@ -622,7 +624,8 @@ export const PartModal: React.FC = () => {
 };
 
 export const PlanModal: React.FC = () => {
-  const { db, modal, closeModal, getPlan, getSite, assignablePeople, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getPlan, getSite, canonicalPersonId, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const open = modal.type === "plan";
   const plan = open && modal.planId ? getPlan(modal.planId) : undefined;
@@ -645,7 +648,7 @@ export const PlanModal: React.FC = () => {
     setMode(plan?.mode || "固定周期");
     setCycle(String(plan?.cycle || 90));
     setDate(plan?.date || d(7));
-    setOwner(plan?.owner || "");
+    setOwner(canonicalPersonId(plan?.owner));
     setActive(plan?.active !== false);
     setError("");
   }, [open, plan, db.templates]);
@@ -760,7 +763,7 @@ export const PlanModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("生成待派工单") },
-                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
+                ...staffOptions,
               ]}
             />
           </FieldLabel>

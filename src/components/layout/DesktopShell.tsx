@@ -8,6 +8,7 @@ import {
   Cloud,
   CloudOff,
   Database,
+  Download,
   FileText,
   Globe,
   HardHat,
@@ -111,7 +112,20 @@ export const BrandMark: React.FC<{ className?: string }> = ({ className }) => (
 export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { page, navigate, navigateHref } = useRouter();
   const { lang, setLang, t, fmt } = useI18n();
-  const { db, accountName, currentUser, syncStatus, refreshFromServer, reminders, stockAlerts, setModal, logout } = useOps();
+  const {
+    db,
+    accountName,
+    currentUser,
+    syncStatus,
+    hasConflictBackup,
+    downloadConflictBackup,
+    clearConflictBackup,
+    refreshFromServer,
+    reminders,
+    stockAlerts,
+    setModal,
+    logout,
+  } = useOps();
 
   const activeNav = routeToNav(page);
   const openTicketsCount = db.tickets.filter(isOpenTicket).length;
@@ -311,38 +325,51 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
             </a>
 
             {accountName && (
-              <button
-                type="button"
-                onClick={() => void refreshFromServer(false)}
-                title={t("点击立即同步云端数据")}
-                className={cn(
-                  "hidden h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors sm:inline-flex",
-                  syncStatus === "synced"
-                    ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
-                    : syncStatus === "syncing"
-                      ? "border-sky-200 bg-sky-50 text-sky-700"
-                      : "border-amber-200 bg-amber-50 text-amber-700"
-                )}
-              >
-                {syncStatus === "syncing" ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : syncStatus === "offline" || syncStatus === "conflict" ? (
-                  <CloudOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Cloud className="h-3.5 w-3.5" />
-                )}
-                <span className="hidden lg:inline">
-                  {t(
+              <div className="hidden items-center gap-1.5 sm:inline-flex">
+                <button
+                  type="button"
+                  onClick={() => void refreshFromServer(false)}
+                  title={t("点击立即同步云端数据")}
+                  className={cn(
+                    "inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors",
                     syncStatus === "synced"
-                      ? "云端已同步"
+                      ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
                       : syncStatus === "syncing"
-                        ? "正在同步"
-                        : syncStatus === "conflict"
-                          ? "冲突已合并"
-                          : "离线缓存"
+                        ? "border-sky-200 bg-sky-50 text-sky-700"
+                        : "border-amber-200 bg-amber-50 text-amber-700"
                   )}
-                </span>
-              </button>
+                >
+                  {syncStatus === "syncing" ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : syncStatus === "offline" || syncStatus === "conflict" ? (
+                    <CloudOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Cloud className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden lg:inline">
+                    {t(
+                      syncStatus === "synced"
+                        ? "云端已同步"
+                        : syncStatus === "syncing"
+                          ? "正在同步"
+                          : syncStatus === "conflict"
+                            ? "冲突已合并"
+                            : "离线缓存"
+                    )}
+                  </span>
+                </button>
+                {hasConflictBackup && (
+                  <button
+                    type="button"
+                    onClick={downloadConflictBackup}
+                    title={t("下载未同步冲突备份 JSON")}
+                    className="inline-flex h-9 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-800 shadow-hairline hover:bg-amber-100"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span className="hidden lg:inline">{t("冲突备份")}</span>
+                  </button>
+                )}
+              </div>
             )}
 
             {/* Alerts Popover */}
@@ -437,8 +464,20 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setModal({ type: "demo-info" })}>
                     <Database className="h-4 w-4 text-slate-400" />
-                    {t("演示数据")}
+                    {t("数据与备份")}
                   </DropdownMenuItem>
+                  {hasConflictBackup && (
+                    <DropdownMenuItem onSelect={downloadConflictBackup}>
+                      <Download className="h-4 w-4 text-amber-600" />
+                      {t("下载冲突备份")}
+                    </DropdownMenuItem>
+                  )}
+                  {hasConflictBackup && (
+                    <DropdownMenuItem onSelect={clearConflictBackup}>
+                      <Database className="h-4 w-4 text-slate-400" />
+                      {t("清除冲突备份")}
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuItem danger onSelect={() => logout(false)}>
                     <LogOut className="h-4 w-4" />
                     {t("退出登录")}

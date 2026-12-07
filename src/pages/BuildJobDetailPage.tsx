@@ -15,7 +15,7 @@ import { PhotoGallery, type PhotoItem } from "@/components/ui/PhotoGallery";
 export const BuildJobDetailPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getBuild, getSite, setModal } = useOps();
+  const { db, getBuild, getSite, resolvePersonName, setModal } = useOps();
 
   const job = getBuild(params.id);
   const site = getSite(params.id);
@@ -235,7 +235,7 @@ export const BuildJobDetailPage: React.FC = () => {
                         {t(record.notes || "暂无说明")}
                       </p>
                       <p className="tabular-nums text-xs text-slate-500">
-                        {record.date} · {t(record.author)}
+                        {record.date} · {t(resolvePersonName(record.author))}
                         {record.updated ? ` · ${t("编辑于 {0}", record.updated)}` : ""}
                       </p>
                       <div className="space-y-2 rounded-md border border-slate-100 bg-slate-50/60 p-2.5">

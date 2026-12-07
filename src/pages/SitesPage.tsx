@@ -21,7 +21,7 @@ import { Select } from "@/components/ui/Select";
 export const SitesPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, setModal } = useOps();
+  const { db, resolvePersonName, setModal } = useOps();
 
   const { q = "", r = "", s = "", p = "1" } = params;
 
@@ -183,7 +183,9 @@ export const SitesPage: React.FC = () => {
                       <td className="px-4 py-3 text-slate-700">{t(site.region)}</td>
                       <td className="px-4 py-3 text-slate-600">{t(site.type)}</td>
                       <td className="tabular-nums px-4 py-3 text-slate-800">{site.capacity} kWp</td>
-                      <td className="px-4 py-3 text-slate-700">{t(site.owner || "未分配")}</td>
+                      <td className="px-4 py-3 text-slate-700">
+                        {t(resolvePersonName(site.owner) || "未分配")}
+                      </td>
                       <td className="px-4 py-3">
                         <Badge tone={site.state === "在管" ? "emerald" : "slate"}>
                           {t(site.state)}

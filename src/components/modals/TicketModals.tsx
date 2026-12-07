@@ -22,7 +22,7 @@ import {
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOverdueTicket } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
-import { appendLog, applyTicketStatus, nextId, uploadCompressedPhoto, useOps } from "@/store/ops-store";
+import { appendLog, applyTicketStatus, nextId, uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
 import type { Priority, Ticket, TicketStatus } from "@/types/ops";
 import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -36,7 +36,7 @@ import { Select } from "@/components/ui/Select";
 import { Sheet } from "@/components/ui/Sheet";
 
 export const TicketDrawer: React.FC = () => {
-  const { modal, closeModal, setModal, getTicket, getSite, transitionTicket } = useOps();
+  const { modal, closeModal, setModal, getTicket, getSite, resolvePersonName, transitionTicket } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -120,7 +120,7 @@ export const TicketDrawer: React.FC = () => {
           </div>
           <div>
             <dt className="text-xs text-slate-500">{t("执行人")}</dt>
-            <dd className="mt-1 font-medium text-slate-900">{t(ticket.owner || "待分配")}</dd>
+            <dd className="mt-1 font-medium text-slate-900">{t(resolvePersonName(ticket.owner) || "待分配")}</dd>
           </div>
           <div>
             <dt className="text-xs text-slate-500">{t("计划日期")}</dt>
@@ -210,7 +210,8 @@ export const TicketDrawer: React.FC = () => {
 };
 
 export const TicketFormModal: React.FC = () => {
-  const { db, modal, closeModal, getTicket, getSite, saveChange, showToast, assignablePeople } = useOps();
+  const { db, modal, closeModal, getTicket, getSite, saveChange, showToast } = useOps();
+  const staffOptions = useStaffOptions();
   const { t, fmt } = useI18n();
   const { navigate } = useRouter();
 
@@ -380,7 +381,7 @@ export const TicketFormModal: React.FC = () => {
               triggerClassName="w-full"
               options={[
                 { value: "", label: t("先登记，稍后派工") },
-                ...assignablePeople.map((p) => ({ value: p, label: t(p) })),
+                ...staffOptions,
               ]}
             />
           </FieldLabel>
@@ -426,7 +427,18 @@ export const TicketFormModal: React.FC = () => {
 };
 
 export const AssignModal: React.FC = () => {
-  const { modal, closeModal, getTicket, saveChange, clearBulkSelection, showToast, assignablePeople } = useOps();
+  const {
+    modal,
+    closeModal,
+    getTicket,
+    saveChange,
+    clearBulkSelection,
+    showToast,
+    assignablePeople,
+    canonicalPersonId,
+    resolvePersonName,
+  } = useOps();
+  const staffOptions = useStaffOptions();
   const { t } = useI18n();
 
   const open = modal.type === "assign";
@@ -441,11 +453,11 @@ export const AssignModal: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
-    setOwner(single?.owner || assignablePeople[0] || "");
+    setOwner(canonicalPersonId(single?.owner) || assignablePeople[0] || "");
     setDue(single?.due || today);
     setNotes("");
     setError("");
-  }, [open, single, assignablePeople]);
+  }, [open, single, assignablePeople, canonicalPersonId]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -458,11 +470,13 @@ export const AssignModal: React.FC = () => {
         for (const item of items) {
           const tk = next.tickets.find((r) => r.id === item.id);
           if (!tk || !["new", "assigned", "working", "paused"].includes(tk.status)) continue;
+          const prevName = resolvePersonName(tk.owner);
+          const nextName = resolvePersonName(owner);
           const prefix =
-            tk.owner && tk.owner !== owner ? `转派 ${tk.owner} → ` : "安排 ";
+            tk.owner && tk.owner !== owner ? `转派 ${prevName} → ` : "安排 ";
           const dueSuffix = tk.due && tk.due !== due ? `（原计划 ${tk.due}）` : "";
           const noteSuffix = notes.trim() ? ` · ${notes.trim()}` : "";
-          appendLog(tk, `${prefix}${owner} · ${due}${dueSuffix}${noteSuffix}`);
+          appendLog(tk, `${prefix}${nextName} · ${due}${dueSuffix}${noteSuffix}`);
           tk.owner = owner;
           tk.due = due;
           if (tk.status === "new") tk.status = "assigned";
@@ -489,7 +503,7 @@ export const AssignModal: React.FC = () => {
               value={owner}
               onValueChange={setOwner}
               triggerClassName="w-full"
-              options={assignablePeople.map((p) => ({ value: p, label: t(p) }))}
+              options={staffOptions}
             />
           </FieldLabel>
           <FieldLabel label={t("计划日期")} required>

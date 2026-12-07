@@ -13,7 +13,7 @@ import { EmptyState } from "@/components/ui/Feedback";
 export const DispatchPage: React.FC = () => {
   const { params, navigate } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, setModal, staffDirectory } = useOps();
+  const { db, getSite, setModal, staffDirectory, resolvePersonName, matchesPerson } = useOps();
 
   const start =
     /^\d{4}-\d{2}-\d{2}$/.test(params.start || "") && !isNaN(Date.parse(params.start))
@@ -95,7 +95,7 @@ export const DispatchPage: React.FC = () => {
                         className="block w-full rounded-md border border-slate-200/90 bg-white p-2 text-left shadow-hairline transition-colors hover:border-emerald-300"
                       >
                         <div className="text-[11px] font-semibold text-emerald-700">
-                          {t(tk.owner)}
+                          {t(resolvePersonName(tk.owner))}
                         </div>
                         <div className="mt-0.5 line-clamp-2 text-xs text-slate-800">
                           {t(tk.title)}
@@ -160,16 +160,18 @@ export const DispatchPage: React.FC = () => {
           <CardHeader title={t("人员负荷")} />
           <div className="divide-y divide-slate-100">
             {staffDirectory.map((member) => {
-              const person = member.name;
-              const mine = db.tickets.filter((tk) => tk.owner === person && isOpenTicket(tk));
+              const personName = member.name;
+              const mine = db.tickets.filter(
+                (tk) => matchesPerson(tk.owner, member.id) && isOpenTicket(tk)
+              );
               const weekCount = mine.filter((tk) => dates.includes(tk.due)).length;
               const pct = Math.min(100, Math.round((mine.length / 6) * 100));
               const subtitle = member.team ? `${t(member.roleLabel)} · ${t(member.team)}` : t(member.roleLabel);
               return (
-                <div key={person} className="flex items-center justify-between gap-4 px-4 py-3">
+                <div key={member.id} className="flex items-center justify-between gap-4 px-4 py-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span className="text-[13px] font-semibold text-slate-900">{t(person)}</span>
+                      <span className="text-[13px] font-semibold text-slate-900">{t(personName)}</span>
                       <span className="text-xs text-slate-500">
                         {subtitle} · {t("本周 {0} 项", fmt(weekCount))}
                       </span>
@@ -183,7 +185,7 @@ export const DispatchPage: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => navigate("tickets", { owner: person, s: "open" })}
+                    onClick={() => navigate("tickets", { owner: member.id, s: "open" })}
                     className="tabular-nums shrink-0 text-xs font-medium text-emerald-700 hover:underline"
                   >
                     {t("{0} 项待办", fmt(mine.length))}

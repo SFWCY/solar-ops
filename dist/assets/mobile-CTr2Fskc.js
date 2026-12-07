@@ -1,1 +1,0 @@
-import{c as e,j as t,A as o}from"./App-TGooYGJl.js";import{R as r}from"./charts-BdVQ_gqv.js";import"./leaflet-DMH1-Xw5.js";e.createRoot(document.getElementById("root")).render(t.jsx(r.StrictMode,{children:t.jsx(o,{phonePage:!0})}));

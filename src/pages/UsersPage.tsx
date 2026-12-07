@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { KeyRound, Plus, RefreshCw, Shield, Trash2, UserCheck, UserCog, Users } from "lucide-react";
-import { buildTeams, thailand } from "@/data/seed";
+import { thailand } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { apiFetch, useOps } from "@/store/ops-store";
 import type { BadgeTone, PlatformUser } from "@/types/ops";
@@ -27,7 +27,7 @@ const roleTones: Record<PlatformUser["role"], BadgeTone> = {
 
 export const UsersPage: React.FC = () => {
   const { lang, t, fmt } = useI18n();
-  const { currentUser, reloadStaff, setModal, showToast } = useOps();
+  const { currentUser, availableTeams, reloadStaff, setModal, showToast } = useOps();
 
   const isAdmin = currentUser?.role === "admin";
   const [users, setUsers] = useState<PlatformUser[]>([]);
@@ -429,14 +429,12 @@ export const UsersPage: React.FC = () => {
               />
             </FieldLabel>
             <FieldLabel label={t("所属安装大队")}>
-              <Select
+              <Input
+                list="solar-user-teams"
                 value={newTeam}
-                onValueChange={setNewTeam}
-                triggerClassName="w-full"
-                options={[
-                  { value: "", label: t("不限") },
-                  ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
-                ]}
+                onChange={(e) => setNewTeam(e.target.value)}
+                placeholder={t("选择或输入大队名称（可留空）")}
+                maxLength={40}
               />
             </FieldLabel>
           </div>
@@ -492,14 +490,12 @@ export const UsersPage: React.FC = () => {
               />
             </FieldLabel>
             <FieldLabel label={t("所属安装大队")}>
-              <Select
+              <Input
+                list="solar-user-teams"
                 value={editTeam}
-                onValueChange={setEditTeam}
-                triggerClassName="w-full"
-                options={[
-                  { value: "", label: t("不限") },
-                  ...buildTeams.map((tm) => ({ value: tm, label: t(tm) })),
-                ]}
+                onChange={(e) => setEditTeam(e.target.value)}
+                placeholder={t("选择或输入大队名称（可留空）")}
+                maxLength={40}
               />
             </FieldLabel>
           </div>
@@ -530,6 +526,11 @@ export const UsersPage: React.FC = () => {
       </Dialog>
 
       {/* Delete Confirm Dialog */}
+      <datalist id="solar-user-teams">
+        {availableTeams.map((tm) => (
+          <option key={tm} value={tm} />
+        ))}
+      </datalist>
       <Dialog
         open={Boolean(deletingUser)}
         onOpenChange={(v) => !v && setDeletingUser(null)}
