@@ -1,0 +1,7 @@
+.openai/
+.env
+.venv/
+.solar-state/
+__pycache__/
+*.py[cod]
+.DS_Store

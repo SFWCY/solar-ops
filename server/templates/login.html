@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ words[0] }}</title>
+<style>
+:root{color-scheme:light;font:16px "Aptos","Avenir Next","PingFang SC","Leelawadee UI",sans-serif;color:#172b2b;background:#edf2ee}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:22px;background:radial-gradient(ellipse at 25% 14%,#dae8e0,transparent 62%)}
+main{width:min(860px,100%);display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);overflow:hidden;border:1px solid #dbe6df;border-radius:19px;background:#fff;box-shadow:0 24px 64px #19362c1c}
+header{display:flex;align-items:flex-end;min-height:480px;padding:30px;color:#fff;background:linear-gradient(0deg,#152e2afc 6%,#193b31aa 43%,#13282016 84%),url(login-photo.jpg) center / cover}
+header p{margin:0;max-width:21ch;letter-spacing:-.025em;font-size:clamp(1.3rem,3vw,1.95rem);font-weight:750}
+section{padding:35px;display:grid;align-content:center;gap:22px}
+nav{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-end}
+nav a{font-size:.78rem;text-decoration:none;color:#345a4f;padding:5px 7px;border-radius:5px}
+nav a[aria-current]{color:#075654;background:#dcf3ed;font-weight:700}
+h1,p,form{margin:0}
+h1{font-size:1.55rem}
+form,label{display:grid;gap:6px}
+form{gap:15px}
+label{font-size:.89rem;font-weight:650}
+input,button{font:inherit;min-height:46px;padding:9px 12px;border:1px solid #ceddd4;border-radius:9px}
+input{width:100%;color:#172b2b;background:#fff}
+button{margin-top:5px;background:#086557;color:white;font-weight:700;border-color:#086557;cursor:pointer}
+button:hover{background:#074e45}
+:focus-visible{outline:3px solid #25927e;outline-offset:2px}
+.error{color:#a0263b;font-size:.9rem}
+@media(max-width:620px){body{padding:13px}main{max-width:410px;grid-template-columns:1fr}header{min-height:154px;padding:20px}section{padding:18px 20px 24px;gap:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><p>{{ words[0] }}</p></header>
+<section>
+<nav>
+{% for code, label in [('zh-CN', '简体中文'), ('en', 'English'), ('th', 'ไทย')] %}
+<a href="?lang={{ code }}{% if mobile %}&amp;view=mobile{% endif %}" lang="{{ code }}"{% if lang == code %} aria-current="page"{% endif %}>{{ label }}</a>
+{% endfor %}
+</nav>
+<h1>{{ words[1] }}</h1>
+<form method="post" action="login">
+<input type="hidden" name="lang" value="{{ lang }}">
+{% if mobile %}<input type="hidden" name="view" value="mobile">{% endif %}
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="next" value="{{ target }}">
+<label>{{ words[2] }}<input name="username" autocomplete="username" autocapitalize="none" maxlength="32" required></label>
+<label>{{ words[3] }}<input name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+{% if error %}<p class="error" role="alert">{{ words[5] }}</p>{% endif %}
+<button type="submit">{{ words[4] }}</button>
+</form>
+</section>
+</main>
+<script>
+const target = document.querySelector('[name="next"]');
+if (location.hash.startsWith("#/")) {
+  target.value = location.hash;
+  for (const link of document.querySelectorAll("nav a")) link.hash = location.hash;
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="theme-color" content="#132627">
+<meta name="description" content="日巡分布式光伏运维演示站。管理泰国户用光伏的勘查、施工并网、仓库和长期运维。">
+<title>日巡 · 光伏运维管理系统</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<script defer src="vendor/lucide.js"></script>
+<script defer src="vendor/leaflet.js"></script>
+<script defer src="vendor/marked.js"></script>
+<script defer src="data.js"></script>
+<script defer src="lifecycle-data.js"></script>
+<script defer src="views.js"></script>
+<script defer src="map.js"></script>
+<script defer src="actions.js"></script>
+<script defer src="construction.js"></script>
+<script defer src="warehouse.js"></script>
+<script defer src="locale-dictionary.js"></script>
+<script defer src="i18n.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到主内容</a>
+<div id="workspace">
+<aside id="sidebar" aria-label="导航"></aside>
+<div class="shell">
+<header id="topbar"></header>
+<main id="main" tabindex="-1"></main>
+</div>
+</div>
+<nav id="bottom-nav" aria-label="移动导航"></nav>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
