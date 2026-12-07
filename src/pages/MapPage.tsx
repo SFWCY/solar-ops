@@ -24,7 +24,7 @@ import { SegmentedTabs } from "@/components/ui/Tabs";
 export const MapPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
   const { t, fmt } = useI18n();
-  const { db, getSite, getBuild, showToast } = useOps();
+  const { db, getBuild, showToast } = useOps();
 
   const {
     mode = "sites",
@@ -49,7 +49,9 @@ export const MapPage: React.FC = () => {
     () => computeMapItems(db, { mode, k, near, lat, lng, radius, when, phase, term }),
     [db, mode, k, near, lat, lng, radius, when, phase, term]
   );
-  const selectedSite = getSite(focus) || (near ? getSite(near) : undefined);
+  const selectedSite =
+    results.find((item) => item.site.id === focus)?.site ||
+    (near ? results.find((item) => item.site.id === near)?.site : undefined);
 
   const visibleList = useMemo(
     () =>
@@ -262,6 +264,7 @@ export const MapPage: React.FC = () => {
                 value={term}
                 onValueChange={(v) => setQuery({ term: v })}
                 ariaLabel={t("服务期状态")}
+                triggerClassName="min-w-[152px]"
                 options={[
                   { value: "", label: t("全部服务期状态") },
                   { value: "emerald", label: t("服务期内") },
@@ -323,7 +326,7 @@ export const MapPage: React.FC = () => {
           <SolarMap
             items={results}
             mode={mode}
-            focusId={focus}
+            focusId={selectedSite?.id || ""}
             origin={origin}
             radiusKm={Number(radius) || 10}
             onSelectSite={(id) => setQuery({ focus: id })}

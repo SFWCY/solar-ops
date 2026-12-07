@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { Camera, Check, ClipboardCheck, Navigation, Sun, Upload } from "lucide-react";
 import { buildStages, demoKits, surveyEvidence } from "@/data/seed";
 import { useI18n } from "@/i18n";
-import { coordinates, formatRemainingTerm, googleNavUrl, isSafePhotoSrc, serviceInfo } from "@/lib/geo";
+import { collectStagePhotos, coordinates, formatRemainingTerm, googleNavUrl, isDemoPhotoSrc, isSafePhotoSrc, serviceInfo } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
@@ -25,15 +25,22 @@ export const BuildJobDetailPage: React.FC = () => {
     const list: PhotoItem[] = [];
     for (const [key, label] of surveyEvidence) {
       const p = job.survey.docPhotos?.[key];
-      if (isSafePhotoSrc(p)) list.push({ src: p!, caption: t(label) });
+      if (isSafePhotoSrc(p)) {
+        list.push({
+          src: p!,
+          caption: `${t(label)}${isDemoPhotoSrc(p) ? ` · ${t("演示样图")}` : ""}`,
+        });
+      }
     }
     for (const entry of job.entries) {
       const stageLabel = buildStages[entry.stage]?.label || "";
-      for (const p of entry.photos || []) {
-        if (isSafePhotoSrc(p)) list.push({ src: p, caption: t(stageLabel) });
-      }
-      if (entry.sample) {
-        list.push({ src: "./solar.jpg", caption: t(stageLabel) });
+      for (const item of collectStagePhotos(entry, entry.stage)) {
+        list.push({
+          src: item.src,
+          caption: `${t(stageLabel)}${item.evidence ? ` · ${t(item.evidence)}` : ""}${
+            item.demo ? ` · ${t("演示样图")}` : ""
+          }`,
+        });
       }
     }
     return list;
@@ -177,11 +184,17 @@ export const BuildJobDetailPage: React.FC = () => {
             {buildStages.map((stage, idx) => {
               const record = job.entries.find((item) => item.stage === idx);
               const active = idx === job.stage;
-              const stagePhotos: PhotoItem[] = [
+              const stagePhotos = collectStagePhotos(record, idx);
+              const extraPhotos: PhotoItem[] = [
                 ...(record?.photos || [])
                   .filter((p) => isSafePhotoSrc(p))
-                  .map((src) => ({ src })),
-                ...(record?.sample ? [{ src: "./solar.jpg" }] : []),
+                  .map((src) => ({
+                    src,
+                    caption: `${t(stage.label)}${isDemoPhotoSrc(src) ? ` · ${t("演示样图")}` : ""}`,
+                  })),
+                ...(record?.sample
+                  ? [{ src: "./photos/roof-install.jpg", caption: `${t(stage.label)} · ${t("演示样图")}` }]
+                  : []),
               ];
 
               return (
@@ -225,14 +238,40 @@ export const BuildJobDetailPage: React.FC = () => {
                         {record.date} · {t(record.author)}
                         {record.updated ? ` · ${t("编辑于 {0}", record.updated)}` : ""}
                       </p>
-                      {record.evidence.length > 0 && (
-                        <p className="text-xs text-slate-500">
-                          {t("资料：{0}", record.evidence.map((ev) => t(ev)).join("、"))}
-                        </p>
-                      )}
-                      {stagePhotos.length > 0 && (
+                      <div className="space-y-2 rounded-md border border-slate-100 bg-slate-50/60 p-2.5">
+                        {stage.evidence.map((ev) => {
+                          const bound = (record.evidencePhotos?.[ev] || []).filter((p) => isSafePhotoSrc(p));
+                          const checked = record.evidence.includes(ev) || bound.length > 0;
+                          return (
+                            <div key={ev} className="space-y-1.5 border-b border-slate-100 pb-2 last:border-b-0 last:pb-0">
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <span className={checked ? "font-medium text-slate-800" : "text-slate-500"}>
+                                  {checked ? "✓ " : "○ "}
+                                  {t(ev)}
+                                </span>
+                                <Badge tone={bound.length > 0 ? "emerald" : checked ? "sky" : "slate"}>
+                                  {bound.length > 0
+                                    ? t("{0} 张照片", fmt(bound.length))
+                                    : t(checked ? "已确认无图" : "未完成")}
+                                </Badge>
+                              </div>
+                              {bound.length > 0 && (
+                                <PhotoGallery
+                                  photos={bound.map((src) => ({
+                                    src,
+                                    caption: `${t(ev)}${isDemoPhotoSrc(src) ? ` · ${t("演示样图")}` : ""}`,
+                                  }))}
+                                  thumbClassName="h-16 w-22"
+                                  downloadPrefix={`${site.id}-stage-${idx}-${ev}`}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {extraPhotos.length > 0 && (
                         <PhotoGallery
-                          photos={stagePhotos}
+                          photos={extraPhotos}
                           thumbClassName="h-18 w-24"
                           downloadPrefix={`${site.id}-stage-${idx}`}
                         />
@@ -312,13 +351,26 @@ export const BuildJobDetailPage: React.FC = () => {
                         <span className="font-medium text-slate-700">{t(label)}</span>
                         <div className="mt-0.5">
                           <Badge tone={hasPhoto || job.survey.docs[key] ? "emerald" : "slate"}>
-                            {t(hasPhoto ? "已上传" : job.survey.docs[key] ? "样例已登记" : "待补")}
+                            {t(
+                              hasPhoto
+                                ? isDemoPhotoSrc(photo)
+                                  ? "演示样图"
+                                  : "已上传"
+                                : job.survey.docs[key]
+                                  ? "样例已登记"
+                                  : "待补"
+                            )}
                           </Badge>
                         </div>
                       </div>
                       {hasPhoto && (
                         <PhotoGallery
-                          photos={[{ src: photo!, caption: t(label) }]}
+                          photos={[
+                            {
+                              src: photo!,
+                              caption: `${t(label)}${isDemoPhotoSrc(photo) ? ` · ${t("演示样图")}` : ""}`,
+                            },
+                          ]}
                           thumbClassName="h-12 w-16"
                           downloadPrefix={`${site.id}-${key}`}
                         />

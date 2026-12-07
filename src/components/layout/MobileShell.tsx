@@ -34,6 +34,8 @@ export const MobileShell: React.FC<{ children: React.ReactNode }> = ({ children 
     map: "运维地图",
     sites: "站点档案",
     build: "勘查与施工",
+    warehouse: "仓库管理",
+    users: "账号管理",
   };
   const heading = titles[active] || "日巡现场";
 

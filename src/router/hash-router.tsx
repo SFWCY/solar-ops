@@ -14,6 +14,7 @@ export type PageName =
   | "dispatch"
   | "assets"
   | "reports"
+  | "users"
   | "prd"
   | "field";
 
@@ -31,6 +32,7 @@ export const validPages = new Set<PageName>([
   "dispatch",
   "assets",
   "reports",
+  "users",
   "prd",
   "field",
 ]);
@@ -44,6 +46,8 @@ export const phoneRoutes = new Set<PageName>([
   "site",
   "build",
   "buildjob",
+  "warehouse",
+  "users",
 ]);
 
 export function buildHashUrl(page: PageName, values: Record<string, string | number | undefined> = {}): string {

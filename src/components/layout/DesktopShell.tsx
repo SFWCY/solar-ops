@@ -5,21 +5,26 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  Cloud,
+  CloudOff,
   Database,
   FileText,
   Globe,
   HardHat,
+  KeyRound,
   LayoutGrid,
   LogOut,
   Map as MapIcon,
   Menu,
   PanelsTopLeft,
+  RefreshCw,
   Repeat2,
   Search,
   ShieldCheck,
   Smartphone,
   Sun,
   TrendingUp,
+  Users,
   Warehouse,
 } from "lucide-react";
 import { locales, useI18n } from "@/i18n";
@@ -79,6 +84,10 @@ const navGroups: { heading: string; items: NavDef[] }[] = [
       { id: "reports", label: "运维报告", icon: TrendingUp },
     ],
   },
+  {
+    heading: "系统管理",
+    items: [{ id: "users", label: "账号管理", icon: Users }],
+  },
 ];
 
 const routeToNav = (page: PageName): PageName => {
@@ -102,7 +111,7 @@ export const BrandMark: React.FC<{ className?: string }> = ({ className }) => (
 export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { page, navigate, navigateHref } = useRouter();
   const { lang, setLang, t, fmt } = useI18n();
-  const { db, accountName, reminders, stockAlerts, setModal, logout } = useOps();
+  const { db, accountName, currentUser, syncStatus, refreshFromServer, reminders, stockAlerts, setModal, logout } = useOps();
 
   const activeNav = routeToNav(page);
   const openTicketsCount = db.tickets.filter(isOpenTicket).length;
@@ -119,6 +128,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
     dispatch: "人员调度",
     assets: "质保与备件",
     reports: "运维报告",
+    users: "账号管理",
     prd: "产品需求文档",
   };
 
@@ -300,6 +310,41 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
               <span className="hidden sm:inline">{t("移动版")}</span>
             </a>
 
+            {accountName && (
+              <button
+                type="button"
+                onClick={() => void refreshFromServer(false)}
+                title={t("点击立即同步云端数据")}
+                className={cn(
+                  "hidden h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors sm:inline-flex",
+                  syncStatus === "synced"
+                    ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
+                    : syncStatus === "syncing"
+                      ? "border-sky-200 bg-sky-50 text-sky-700"
+                      : "border-amber-200 bg-amber-50 text-amber-700"
+                )}
+              >
+                {syncStatus === "syncing" ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : syncStatus === "offline" || syncStatus === "conflict" ? (
+                  <CloudOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden lg:inline">
+                  {t(
+                    syncStatus === "synced"
+                      ? "云端已同步"
+                      : syncStatus === "syncing"
+                        ? "正在同步"
+                        : syncStatus === "conflict"
+                          ? "冲突已合并"
+                          : "离线缓存"
+                  )}
+                </span>
+              </button>
+            )}
+
             {/* Alerts Popover */}
             <Popover>
               <PopoverTrigger asChild>
@@ -378,8 +423,18 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                 <DropdownMenuContent align="end">
                   <div className="border-b border-slate-100 px-2.5 py-2">
                     <div className="text-[11px] text-slate-500">{t("当前登录")}</div>
-                    <div className="text-[13px] font-semibold text-slate-900">{accountName}</div>
+                    <div className="text-[13px] font-semibold text-slate-900">
+                      {currentUser?.displayName || accountName}
+                    </div>
                   </div>
+                  <DropdownMenuItem onSelect={() => navigate("users")}>
+                    <Users className="h-4 w-4 text-slate-400" />
+                    {t("账号管理")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setModal({ type: "change-password" })}>
+                    <KeyRound className="h-4 w-4 text-slate-400" />
+                    {t("修改密码")}
+                  </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setModal({ type: "demo-info" })}>
                     <Database className="h-4 w-4 text-slate-400" />
                     {t("演示数据")}

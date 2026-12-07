@@ -202,6 +202,31 @@ function buildSeedSites(): Site[] {
       state: number % 19 === 0 ? "暂停" : "在管",
     });
   }
+
+  // Assign deterministic 7-year O&M service terms for seeded active sites only
+  const fixedStarts: Record<number, string> = {
+    0: dayShift(today, -400),
+    1: dayShift(today, -505),
+    2: dayShift(today, -600),
+    7: dayShift(today, -2500),
+    8: dayShift(today, -2600),
+  };
+  sites.forEach((site, idx) => {
+    if (site.state !== "在管") return;
+    if (fixedStarts[idx]) {
+      site.service = makeService(fixedStarts[idx], "演示补录");
+      return;
+    }
+    const bucket = idx % 22;
+    const daysAgo =
+      bucket === 0
+        ? 2565 + ((idx * 11) % 135)
+        : bucket === 1
+          ? 2475 + ((idx * 13) % 72)
+          : 120 + ((idx * 89) % 2230);
+    site.service = makeService(dayShift(today, -daysAgo), "演示补录");
+  });
+
   return sites;
 }
 
@@ -249,6 +274,16 @@ function buildSeedTickets(sites: Site[]): Ticket[] {
         log: [{ label: status === "done" ? "检修归档" : "工单已登记", at: historyAt }],
         notes: status === "done" || status === "review" ? description : "",
         completed: status === "done" ? d(when) : "",
+        ...(status === "review" || status === "done"
+          ? {
+              photos:
+                type === "设备更换"
+                  ? ["./photos/bidirectional-meter.jpg"]
+                  : type === "故障维修" || type === "专项检查"
+                    ? ["./photos/inverter-wiring.jpg"]
+                    : ["./photos/roof-install.jpg", "./photos/inverter-wiring.jpg"],
+            }
+          : {}),
       };
     }
   );
@@ -365,14 +400,39 @@ export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
         ...(transferred ? { service: makeService(d(-8), "施工移交") } : {}),
       });
 
-      const entries = Array.from({ length: stage + 1 }, (_, position) => ({
-        stage: position,
-        date: d(Math.min(0, visit + position)),
-        author: buildTeams[team],
-        notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
-        photos: [],
-        evidence: position ? [buildStages[position].evidence[0]] : [],
-      }));
+      const stageEvidenceSamplePhotos: Record<number, Record<string, string[]>> = {
+        0: { 材料到场: ["./photos/materials-delivery.jpg"] },
+        1: {
+          施工过程: ["./photos/materials-delivery.jpg"],
+          组件阵列: ["./photos/roof-install.jpg"],
+          逆变器与汇流箱接线: ["./photos/inverter-wiring.jpg"],
+        },
+        2: { 系统调试完成: ["./photos/inverter-wiring.jpg"], 施工完工: ["./photos/roof-install.jpg"] },
+        3: { 双向电表及铭牌: ["./photos/bidirectional-meter.jpg"] },
+        4: { "并网提交凭证（演示）": ["./photos/bidirectional-meter.jpg"] },
+        5: { "并网审核通过凭证（演示）": ["./photos/roof-install.jpg"] },
+      };
+
+      const entries = Array.from({ length: stage + 1 }, (_, position) => {
+        const evidenceMap = stageEvidenceSamplePhotos[position] || {};
+        const selectedEvidence = position ? [buildStages[position].evidence[0]] : [];
+        const evidencePhotos: Record<string, string[]> = {};
+        for (const [evKey, imgs] of Object.entries(evidenceMap)) {
+          if (position === 0 || selectedEvidence.includes(evKey) || position === stage) {
+            evidencePhotos[evKey] = [...imgs];
+            if (!selectedEvidence.includes(evKey)) selectedEvidence.push(evKey);
+          }
+        }
+        return {
+          stage: position,
+          date: d(Math.min(0, visit + position)),
+          author: buildTeams[team],
+          notes: position === stage ? "本户已更新当前阶段，可查看对应现场留档。" : "已确认本阶段进度。",
+          photos: [],
+          evidence: selectedEvidence,
+          evidencePhotos,
+        };
+      });
 
       return {
         siteId,
@@ -385,6 +445,10 @@ export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
           date: d(Math.min(-1, visit - 2)),
           notes: "现场确认屋面和入户位置。",
           docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, true])),
+          docPhotos: {
+            frontPhoto: "./photos/house-front.jpg",
+            doorPhoto: "./photos/house-number.jpg",
+          },
         },
         entries,
         handoff: transferred ? { date: d(-8), owner: "阿南" } : null,
@@ -434,72 +498,10 @@ export function migrateLifecycle(data: OpsDatabase): OpsDatabase {
     data.construction = jobs;
     data.skus = structuredClone(seedSkus);
     data.stockMoves = moves.reverse();
-
-    for (const [index, start] of [
-      [0, dayShift(today, -400)],
-      [1, dayShift(today, -505)],
-      [2, dayShift(today, -600)],
-      [7, dayShift(today, -2500)],
-      [8, dayShift(today, -2600)],
-    ] as const) {
-      const site = data.sites.find((entry) => entry.id === "PV-" + String(index + 1).padStart(4, "0"));
-      if (site && !site.service) site.service = makeService(start, "演示补录");
-    }
-    data.lifecycleVersion = 1;
+    data.lifecycleVersion = 2;
   }
 
   if ((data.lifecycleVersion ?? 1) < 2) {
-    // 1. Populate 7-year O&M service terms for all active sites lacking one
-    data.sites.forEach((site, idx) => {
-      if (site.state === "在管" && !site.service) {
-        const bucket = idx % 22;
-        const daysAgo =
-          bucket === 0
-            ? 2565 + ((idx * 11) % 135) // expired (~4.5%)
-            : bucket === 1
-              ? 2475 + ((idx * 13) % 72) // expiring within 90 days (~4.5%)
-              : 120 + ((idx * 89) % 2230); // in active term (~91%)
-        site.service = makeService(dayShift(today, -daysAgo), "合同起算");
-      }
-    });
-
-    // 2. Populate realistic documentary field photos across construction stages & surveys
-    const stagePhotoMap: Record<number, string[]> = {
-      0: ["./photos/materials-delivery.jpg"],
-      1: ["./photos/roof-install.jpg", "./photos/materials-delivery.jpg"],
-      2: ["./photos/inverter-wiring.jpg", "./photos/roof-install.jpg"],
-      3: ["./photos/bidirectional-meter.jpg"],
-      4: ["./photos/bidirectional-meter.jpg", "./photos/inverter-wiring.jpg"],
-      5: ["./photos/roof-install.jpg", "./photos/inverter-wiring.jpg"],
-    };
-
-    for (const job of data.construction || []) {
-      if (job.survey && !job.survey.docPhotos) {
-        job.survey.docPhotos = {
-          frontPhoto: "./photos/house-front.jpg",
-          doorPhoto: "./photos/house-number.jpg",
-        };
-      }
-      for (const entry of job.entries || []) {
-        if ((!entry.photos || entry.photos.length === 0) && stagePhotoMap[entry.stage]) {
-          entry.photos = [...stagePhotoMap[entry.stage]];
-        }
-      }
-    }
-
-    // 3. Populate realistic field photos on seeded review & completed tickets
-    for (const ticket of data.tickets || []) {
-      if ((ticket.status === "review" || ticket.status === "done") && (!ticket.photos || ticket.photos.length === 0)) {
-        if (ticket.type === "设备更换") {
-          ticket.photos = ["./photos/bidirectional-meter.jpg"];
-        } else if (ticket.type === "故障维修" || ticket.type === "专项检查") {
-          ticket.photos = ["./photos/inverter-wiring.jpg"];
-        } else {
-          ticket.photos = ["./photos/roof-install.jpg", "./photos/inverter-wiring.jpg"];
-        }
-      }
-    }
-
     data.lifecycleVersion = 2;
   }
 

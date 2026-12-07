@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   CalendarDays,
   ClipboardList,
@@ -6,6 +6,7 @@ import {
   FileText,
   Globe,
   HardHat,
+  KeyRound,
   LayoutGrid,
   LogOut,
   Map as MapIcon,
@@ -14,17 +15,19 @@ import {
   ShieldCheck,
   Sun,
   TrendingUp,
+  Users,
   Warehouse,
 } from "lucide-react";
 import { locales, useI18n } from "@/i18n";
 import { phoneRoutes, useRouter, type PageName } from "@/router/hash-router";
-import { useOps } from "@/store/ops-store";
+import { apiFetch, useOps } from "@/store/ops-store";
 import type { Language } from "@/types/ops";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { CommandPalette } from "@/components/ui/CommandPalette";
 import { Dialog } from "@/components/ui/Dialog";
 import { Callout, EmptyState } from "@/components/ui/Feedback";
+import { FieldLabel, Input } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 import {
   AssignModal,
@@ -93,8 +96,110 @@ export const DemoInfoModal: React.FC = () => {
   return (
     <Dialog open={modal.type === "demo-info"} onOpenChange={(v) => !v && closeModal()} title={t("演示数据")} maxWidthClass="max-w-md">
       <Callout>
-        {t("站点和工单为虚构数据。你录入的内容仅保存在当前浏览器，每位访客都可独立试用。")}
+        {t("初始站点和工单为虚构演示数据。登录后新建勘查、施工照片、库存与工单修改会自动压缩并同步至服务端，支持手机与电脑端共享查看。")}
       </Callout>
+    </Dialog>
+  );
+};
+
+export const ChangePasswordModal: React.FC = () => {
+  const { modal, closeModal, showToast } = useOps();
+  const { t } = useI18n();
+  const open = modal.type === "change-password";
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (newPassword.length < 8) {
+      setError(t("新密码长度需为 8 至 256 位。"));
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError(t("两次输入的新密码不一致。"));
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await apiFetch("api/me/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(t(data.message || "修改密码失败"));
+        return;
+      }
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      closeModal();
+      showToast("密码已更新");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => {
+        if (!v) {
+          setCurrentPassword("");
+          setNewPassword("");
+          setConfirmPassword("");
+          setError("");
+          closeModal();
+        }
+      }}
+      title={t("修改我的密码")}
+      maxWidthClass="max-w-sm"
+    >
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <FieldLabel label={t("当前密码")} required>
+          <Input
+            type="password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            required
+          />
+        </FieldLabel>
+        <FieldLabel label={t("新密码（至少 8 位）")} required>
+          <Input
+            type="password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            minLength={8}
+            maxLength={256}
+            required
+          />
+        </FieldLabel>
+        <FieldLabel label={t("确认新密码")} required>
+          <Input
+            type="password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            minLength={8}
+            maxLength={256}
+            required
+          />
+        </FieldLabel>
+        {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+          <Button variant="secondary" onClick={closeModal}>
+            {t("取消")}
+          </Button>
+          <Button type="submit" variant="primary" disabled={busy}>
+            <KeyRound className="h-3.5 w-3.5" />
+            {t("确认修改")}
+          </Button>
+        </div>
+      </form>
     </Dialog>
   );
 };
@@ -110,6 +215,7 @@ const allMenuLinks: { id: PageName; label: string; icon: React.FC<{ className?: 
   { id: "dispatch", label: "人员调度", icon: CalendarDays },
   { id: "assets", label: "质保与备件", icon: ShieldCheck },
   { id: "reports", label: "运维报告", icon: TrendingUp },
+  { id: "users", label: "账号管理", icon: Users },
   { id: "prd", label: "产品需求文档", icon: FileText },
 ];
 
@@ -193,6 +299,7 @@ export const ModalHost: React.FC = () => (
     <CommandPalette />
     <AlertsModal />
     <DemoInfoModal />
+    <ChangePasswordModal />
     <MoreMenuModal />
     <TicketDrawer />
     <TicketFormModal />

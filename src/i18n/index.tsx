@@ -85,6 +85,54 @@ const extraDictionary = `
 {0} 个在管站点服务期分布|{0} active sites by O&M term|สัดส่วนระยะบริการ {0} ไซต์ที่ดูแล
 7 年运维期|7-Year O&M Term|ระยะบริการ 7 ปี
 全部|All|ทั้งหมด
+演示样图|Sample photo|ภาพตัวอย่าง
+上传工序照片|Upload task photo|อัปโหลดรูปขั้นตอน
+工序资料与对应照片|Sub-tasks & bound photos|รายการงานและรูปถ่าย
+补充现场照片|Additional stage photos|รูปถ่ายหน้างานเพิ่มเติม
+正在压缩并上传照片，请稍候...|Compressing and uploading photos...|กำลังบีบอัดและอัปโหลดรูปถ่าย...
+已确认无图|Confirmed (no photo)|ยืนยันแล้ว (ไม่มีรูป)
+未完成|Pending|รอดำเนินการ
+系统管理|System|ระบบ
+账号管理|Accounts|จัดการบัญชี
+修改我的密码|Change password|เปลี่ยนรหัสผ่าน
+修改密码|Change password|เปลี่ยนรหัสผ่าน
+新建账号|New account|สร้างบัญชีใหม่
+新建平台账号|New platform account|สร้างบัญชีใหม่
+登录账号|Username|ชื่อผู้ใช้
+姓名 / 显示名称|Display name|ชื่อที่แสดง
+角色|Role|บทบาท
+所属安装大队|Installation team|ทีมติดตั้ง
+所属大队|Team|ทีม
+状态|Status|สถานะ
+创建时间|Created|วันที่สร้าง
+管理员|Admin|ผู้ดูแลระบบ
+调度员|Dispatcher|ผู้จ่ายงาน
+现场工程|Field Engineer|วิศวกรภาคสนาม
+全部角色|All roles|ทุกบทบาท
+启用中|Active|ใช้งานอยู่
+已停用|Disabled|ปิดใช้งาน
+平台账号总数|Total accounts|บัญชีทั้งหมด
+现场工程账号|Field accounts|บัญชีภาคสนาม
+编辑 / 重置密码|Edit / Reset|แก้ไข / รีเซ็ตรหัส
+启用|Enable|เปิดใช้งาน
+停用|Disable|ปิดใช้งาน
+删除账号|Delete account|ลบบัญชี
+确认删除|Confirm delete|ยืนยันการลบ
+创建账号|Create account|สร้างบัญชี
+不限|Any|ไม่จำกัด
+启用该账号|Account active|เปิดใช้งานบัญชีนี้
+初始密码（至少 8 位）|Initial password (8+ chars)|รหัสผ่านเริ่มต้น (อย่างน้อย 8 ตัว)
+重置密码（留空则保持原密码）|Reset password (leave blank to keep)|รีเซ็ตรหัสผ่าน (เว้นว่างหากไม่เปลี่ยน)
+云端已同步|Synced|ซิงก์แล้ว
+正在同步|Syncing|กำลังซิงก์
+冲突已合并|Conflict merged|รวมข้อมูลขัดแย้งแล้ว
+离线缓存|Offline cache|แคชออฟไลน์
+点击立即同步云端数据|Click to sync now|คลิกเพื่อซิงก์ทันที
+当前密码|Current password|รหัสผ่านปัจจุบัน
+新密码（至少 8 位）|New password (8+ chars)|รหัสผ่านใหม่ (อย่างน้อย 8 ตัว)
+确认新密码|Confirm new password|ยืนยันรหัสผ่านใหม่
+确认修改|Update password|อัปเดตรหัสผ่าน
+刷新|Refresh|รีเฟรช
 `;
 
 interface PatternEntry {

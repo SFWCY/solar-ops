@@ -2,11 +2,11 @@ import React, { useMemo } from "react";
 import { Camera, Map as MapIcon, Plus } from "lucide-react";
 import { buildStages, buildTeams } from "@/data/seed";
 import { useI18n } from "@/i18n";
-import { isSafePhotoSrc } from "@/lib/geo";
+import { collectJobPhotoCount } from "@/lib/geo";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
 import { cn } from "@/lib/utils";
-import type { BadgeTone, ConstructionJob } from "@/types/ops";
+import type { BadgeTone } from "@/types/ops";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, PageHeader } from "@/components/ui/Card";
@@ -23,18 +23,6 @@ const stageBarColors: Record<BadgeTone, string> = {
   emerald: "bg-emerald-600",
   rose: "bg-rose-500",
 };
-
-function countJobPhotos(job: ConstructionJob): number {
-  const docCount = Object.values(job.survey.docPhotos || {}).filter((p) => isSafePhotoSrc(p)).length;
-  const stageCount = job.entries.reduce(
-    (sum, entry) =>
-      sum +
-      (entry.photos || []).filter((p) => isSafePhotoSrc(p)).length +
-      (entry.sample ? 1 : 0),
-    0
-  );
-  return docCount + stageCount;
-}
 
 export const BuildPage: React.FC = () => {
   const { params, phonePage, navigate, setQuery } = useRouter();
@@ -222,7 +210,7 @@ export const BuildPage: React.FC = () => {
               const site = getSite(job.siteId);
               if (!site) return null;
               const stage = buildStages[job.stage];
-              const photoCount = countJobPhotos(job);
+              const photoCount = collectJobPhotoCount(job);
               return (
                 <button
                   key={job.siteId}
@@ -268,7 +256,7 @@ export const BuildPage: React.FC = () => {
                   const site = getSite(job.siteId);
                   if (!site) return null;
                   const stage = buildStages[job.stage];
-                  const photoCount = countJobPhotos(job);
+                  const photoCount = collectJobPhotoCount(job);
                   const stepPct = Math.round(((job.stage + 1) / buildStages.length) * 100);
                   return (
                     <tr

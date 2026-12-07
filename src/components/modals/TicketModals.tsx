@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   CalendarCog,
@@ -23,7 +23,7 @@ import {
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOverdueTicket } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
-import { appendLog, applyTicketStatus, compressJpeg, nextId, useOps } from "@/store/ops-store";
+import { appendLog, applyTicketStatus, nextId, uploadCompressedPhoto, useOps } from "@/store/ops-store";
 import type { Priority, Ticket, TicketStatus } from "@/types/ops";
 import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -538,8 +538,11 @@ export const FieldWorkModal: React.FC = () => {
   const [legacyDraftHint, setLegacyDraftHint] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const sessionRef = useRef(0);
 
   useEffect(() => {
+    sessionRef.current += 1;
+    setBusy(false);
     if (!open || !ticket) return;
     const draft = getDraft(ticket.id);
     const isLegacyDraft = Boolean(draft && draft.version !== 2 && ticket.checks.length > 0);
@@ -563,15 +566,21 @@ export const FieldWorkModal: React.FC = () => {
       setError(t("每份记录最多保存 3 张照片。").replace("3", "6"));
       return;
     }
+    const reqSession = sessionRef.current;
     setBusy(true);
     setError("");
     try {
-      const encoded = await Promise.all([...files].map(compressJpeg));
-      setPhotos((prev) => [...prev, ...encoded].slice(0, 6));
+      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      if (sessionRef.current !== reqSession) return;
+      setPhotos((prev) => [...prev, ...uploaded].slice(0, 6));
     } catch (err) {
-      setError(t((err as Error).message));
+      if (sessionRef.current === reqSession) {
+        setError(t((err as Error).message));
+      }
     } finally {
-      setBusy(false);
+      if (sessionRef.current === reqSession) {
+        setBusy(false);
+      }
     }
   };
 

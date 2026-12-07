@@ -13,7 +13,7 @@ import {
 } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { useRouter } from "@/router/hash-router";
-import { compressJpeg, computeStockBalance, nextId, useOps } from "@/store/ops-store";
+import { computeStockBalance, nextId, uploadCompressedPhoto, useOps } from "@/store/ops-store";
 import type { Site, StockMoveLine } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
@@ -50,9 +50,13 @@ export const SurveyModal: React.FC = () => {
   const [notes, setNotes] = useState("");
   const [docs, setDocs] = useState<Record<string, boolean>>({});
   const [docPhotos, setDocPhotos] = useState<Record<string, string>>({});
+  const [uploadingCount, setUploadingCount] = useState(0);
   const [error, setError] = useState("");
+  const sessionRef = useRef(0);
 
   useEffect(() => {
+    sessionRef.current += 1;
+    setUploadingCount(0);
     if (!open) return;
     setName(site?.name || "");
     setContact(site?.contact || "");
@@ -74,13 +78,22 @@ export const SurveyModal: React.FC = () => {
 
   const onDocPhotoChange = async (key: string, file: File | null) => {
     if (!file) return;
+    const reqSession = sessionRef.current;
+    setUploadingCount((c) => c + 1);
     setError("");
     try {
-      const encoded = await compressJpeg(file);
-      setDocPhotos((prev) => ({ ...prev, [key]: encoded }));
+      const uploadedUrl = await uploadCompressedPhoto(file);
+      if (sessionRef.current !== reqSession) return;
+      setDocPhotos((prev) => ({ ...prev, [key]: uploadedUrl }));
       setDocs((prev) => ({ ...prev, [key]: true }));
     } catch (err) {
-      setError(t((err as Error).message));
+      if (sessionRef.current === reqSession) {
+        setError(t((err as Error).message));
+      }
+    } finally {
+      if (sessionRef.current === reqSession) {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
     }
   };
 
@@ -102,6 +115,7 @@ export const SurveyModal: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploadingCount > 0) return;
     setError("");
     if (!name.trim() || !contact.trim() || !region.trim() || !meter.trim()) {
       setError(t("请输入站点、区域、住户姓名和电表号。"));
@@ -316,13 +330,14 @@ export const SurveyModal: React.FC = () => {
                         <button
                           type="button"
                           aria-label={t("删除照片")}
-                          onClick={() =>
+                          onClick={() => {
                             setDocPhotos((prev) => {
                               const next = { ...prev };
                               delete next[key];
                               return next;
-                            })
-                          }
+                            });
+                            setDocs((prev) => ({ ...prev, [key]: false }));
+                          }}
                           className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900 text-white hover:bg-rose-600"
                         >
                           <X className="h-2.5 w-2.5" />
@@ -349,12 +364,15 @@ export const SurveyModal: React.FC = () => {
           </div>
         </fieldset>
 
+        {uploadingCount > 0 && (
+          <p className="text-xs font-medium text-emerald-700">{t("正在压缩并上传照片，请稍候...")}</p>
+        )}
         {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
         <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button type="submit" variant="primary">
+          <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
             {t("保存")}
           </Button>
         </div>
@@ -378,16 +396,22 @@ export const StageModal: React.FC = () => {
   const [author, setAuthor] = useState(tech);
   const [notes, setNotes] = useState("");
   const [evidence, setEvidence] = useState<string[]>([]);
+  const [evidencePhotos, setEvidencePhotos] = useState<Record<string, string[]>>({});
   const [photos, setPhotos] = useState<string[]>([]);
   const [sample, setSample] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
   const [error, setError] = useState("");
+  const sessionRef = useRef(0);
 
   useEffect(() => {
+    sessionRef.current += 1;
+    setUploadingCount(0);
     if (!open || !job || !stage) return;
     setDate(current?.date || today);
     setAuthor(current?.author || tech);
     setNotes(current?.notes || "");
     setEvidence(current?.evidence || []);
+    setEvidencePhotos(current?.evidencePhotos ? structuredClone(current.evidencePhotos) : {});
     setPhotos(current?.photos || []);
     setSample(Boolean(current?.sample));
     setError("");
@@ -395,22 +419,64 @@ export const StageModal: React.FC = () => {
 
   if (!open || !job || !stage) return null;
 
-  const onFilesChange = async (files: FileList | null) => {
+  const totalStagePhotoCount =
+    photos.length + Object.values(evidencePhotos).reduce((sum, list) => sum + list.length, 0);
+
+  const onEvidenceFilesChange = async (evLabel: string, files: FileList | null) => {
     if (!files || !files.length) return;
-    if (photos.length + files.length > 6) {
-      setError(t("每条施工记录最多 3 张照片。").replace("3", "6"));
+    if (totalStagePhotoCount + files.length > 8) {
+      setError(t("每阶段最多上传 8 张照片。"));
       return;
     }
+    const reqSession = sessionRef.current;
+    setUploadingCount((c) => c + 1);
+    setError("");
     try {
-      const encoded = await Promise.all([...files].map(compressJpeg));
-      setPhotos((prev) => [...prev, ...encoded].slice(0, 6));
+      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      if (sessionRef.current !== reqSession) return;
+      setEvidencePhotos((prev) => ({
+        ...prev,
+        [evLabel]: [...(prev[evLabel] || []), ...uploaded],
+      }));
+      setEvidence((prev) => (prev.includes(evLabel) ? prev : [...prev, evLabel]));
     } catch (err) {
-      setError(t((err as Error).message));
+      if (sessionRef.current === reqSession) {
+        setError(t((err as Error).message));
+      }
+    } finally {
+      if (sessionRef.current === reqSession) {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  };
+
+  const onFilesChange = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    if (totalStagePhotoCount + files.length > 8) {
+      setError(t("每阶段最多上传 8 张照片。"));
+      return;
+    }
+    const reqSession = sessionRef.current;
+    setUploadingCount((c) => c + 1);
+    setError("");
+    try {
+      const uploaded = await Promise.all([...files].map(uploadCompressedPhoto));
+      if (sessionRef.current !== reqSession) return;
+      setPhotos((prev) => [...prev, ...uploaded]);
+    } catch (err) {
+      if (sessionRef.current === reqSession) {
+        setError(t((err as Error).message));
+      }
+    } finally {
+      if (sessionRef.current === reqSession) {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
     }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploadingCount > 0) return;
     setError("");
     if (!notes.trim() || !validDate(date) || date > today) {
       setError(t("请填写说明和实际记录日期。"));
@@ -422,12 +488,17 @@ export const StageModal: React.FC = () => {
         if (advance && project.stage !== stageIndex - 1) {
           throw new Error("施工阶段已更新，请刷新后重试。");
         }
+        const cleanedEvidencePhotos: Record<string, string[]> = {};
+        for (const [evKey, imgs] of Object.entries(evidencePhotos)) {
+          if (imgs.length > 0) cleanedEvidencePhotos[evKey] = imgs;
+        }
         const record = {
           stage: stageIndex,
           date,
           notes: notes.trim(),
           photos,
           evidence,
+          evidencePhotos: cleanedEvidencePhotos,
           sample,
           author,
           ...(current ? { updated: today } : {}),
@@ -473,31 +544,85 @@ export const StageModal: React.FC = () => {
         </div>
 
         <fieldset className="rounded-lg border border-slate-200 p-3">
-          <legend className="px-1 text-xs font-medium text-slate-700">{t("工序资料")}</legend>
-          <div className="mt-1 space-y-2">
-            {stage.evidence.map((label) => (
-              <label key={label} className="flex cursor-pointer items-center gap-2 text-[13px] text-slate-700">
-                <Checkbox
-                  checked={evidence.includes(label)}
-                  onCheckedChange={(checked) =>
-                    setEvidence((prev) =>
-                      checked ? [...prev, label] : prev.filter((item) => item !== label)
-                    )
-                  }
-                />
-                <span>{t(label)}</span>
-              </label>
-            ))}
+          <legend className="px-1 text-xs font-medium text-slate-700">{t("工序资料与对应照片")}</legend>
+          <div className="mt-1 space-y-2.5">
+            {stage.evidence.map((label) => {
+              const evPhotos = evidencePhotos[label] || [];
+              return (
+                <div
+                  key={label}
+                  className="space-y-2 rounded-md border border-slate-200/80 bg-slate-50/60 p-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-slate-800">
+                      <Checkbox
+                        checked={evidence.includes(label)}
+                        onCheckedChange={(checked) =>
+                          setEvidence((prev) =>
+                            checked
+                              ? prev.includes(label)
+                                ? prev
+                                : [...prev, label]
+                              : prev.filter((item) => item !== label)
+                          )
+                        }
+                      />
+                      <span>{t(label)}</span>
+                    </label>
+                    <label className="inline-flex h-7 cursor-pointer items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:bg-slate-50">
+                      <Upload className="h-3 w-3 text-emerald-600" />
+                      <span>{t("上传工序照片")}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="sr-only"
+                        onChange={(e) => {
+                          void onEvidenceFilesChange(label, e.target.files);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {evPhotos.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pl-6">
+                      {evPhotos.map((src, i) => (
+                        <div key={i} className="relative">
+                          <img
+                            src={src}
+                            alt={`${t(label)} ${i + 1}`}
+                            className="h-14 w-18 rounded border border-slate-200 object-cover"
+                          />
+                          <button
+                            type="button"
+                            aria-label={t("删除照片")}
+                            onClick={() =>
+                              setEvidencePhotos((prev) => ({
+                                ...prev,
+                                [label]: (prev[label] || []).filter((_, idx) => idx !== i),
+                              }))
+                            }
+                            className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900 text-white shadow hover:bg-rose-600"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </fieldset>
 
-        <FieldLabel label={t("拍照 / 上传")}>
+        <FieldLabel label={t("补充现场照片")}>
           <Input
             type="file"
             accept="image/*"
             multiple
             onChange={(e) => {
-              onFilesChange(e.target.files);
+              void onFilesChange(e.target.files);
               e.target.value = "";
             }}
             className="h-auto py-1.5"
@@ -531,12 +656,15 @@ export const StageModal: React.FC = () => {
           <span>{t("附上光伏现场示例照片")}</span>
         </label>
 
+        {uploadingCount > 0 && (
+          <p className="text-xs font-medium text-emerald-700">{t("正在压缩并上传照片，请稍候...")}</p>
+        )}
         {error && <p className="text-[13px] font-medium text-rose-600">{error}</p>}
         <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button type="submit" variant="primary">
+          <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
             {t("保存")}
           </Button>
         </div>

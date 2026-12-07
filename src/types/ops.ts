@@ -144,8 +144,18 @@ export interface ConstructionStageEntry {
   notes: string;
   photos: string[];
   evidence: string[];
+  evidencePhotos?: Record<string, string[]>;
   sample?: boolean;
   updated?: string;
+}
+
+export interface PlatformUser {
+  username: string;
+  displayName: string;
+  role: "admin" | "dispatcher" | "field";
+  team: string;
+  active: boolean;
+  createdAt: number;
 }
 
 export interface ConstructionJob {

@@ -14,6 +14,7 @@ import { isOverdueTicket } from "@/lib/geo";
 import type {
   OpsDatabase,
   Plan,
+  PlatformUser,
   ReminderItem,
   Site,
   Sku,
@@ -22,12 +23,15 @@ import type {
   WorkDraft,
 } from "@/types/ops";
 
+export type SyncStatus = "synced" | "syncing" | "offline" | "conflict";
+
 export type ModalState =
   | { type: "none" }
   | { type: "global-search" }
   | { type: "alerts" }
   | { type: "demo-info" }
   | { type: "account" }
+  | { type: "change-password" }
   | { type: "more-menu" }
   | { type: "ticket-drawer"; ticketId: string }
   | { type: "ticket-form"; siteId?: string; parentId?: string }
@@ -58,8 +62,39 @@ export function getAccountName(): string | undefined {
   return document.querySelector('meta[name="solar-account"]')?.getAttribute("content") || undefined;
 }
 
+export function getAccountRole(): "admin" | "dispatcher" | "field" {
+  const raw = document.querySelector('meta[name="solar-role"]')?.getAttribute("content");
+  if (raw === "admin" || raw === "dispatcher" || raw === "field") return raw;
+  return "admin";
+}
+
 export function getCsrfToken(): string | undefined {
   return document.querySelector('meta[name="solar-csrf"]')?.getAttribute("content") || undefined;
+}
+
+export function apiUrl(path: string): string {
+  if (typeof window === "undefined") return path;
+  const p = window.location.pathname;
+  const base = p.endsWith("/mobile")
+    ? p.slice(0, -"/mobile".length) + "/"
+    : p.endsWith("/")
+      ? p
+      : p.replace(/[^/]*$/, "");
+  return base + path.replace(/^\.?\//, "");
+}
+
+export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const method = (init.method || "GET").toUpperCase();
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) headers.set("X-CSRF-Token", csrf);
+  }
+  return fetch(apiUrl(path), {
+    credentials: "same-origin",
+    ...init,
+    headers,
+  });
 }
 
 export function getStorageKey(accountName?: string): string {
@@ -113,7 +148,35 @@ export function applyTicketStatus(
   );
 }
 
-export async function compressJpeg(file: File): Promise<string> {
+async function encodeCanvasJpeg(
+  image: HTMLImageElement,
+  maxEdge: number,
+  quality: number
+): Promise<Blob> {
+  const ratio = Math.min(1, maxEdge / Math.max(image.width, image.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(image.width * ratio));
+  canvas.height = Math.max(1, Math.round(image.height * ratio));
+  canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error("有照片无法读取，请改用 JPG 或 PNG。"))),
+      "image/jpeg",
+      quality
+    );
+  });
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("有照片无法读取，请改用 JPG 或 PNG。"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function compressJpegBlob(file: File): Promise<{ blob: Blob; dataUrl: string }> {
   if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) {
     throw new Error("请选择 15 MB 以内的图片。");
   }
@@ -122,17 +185,41 @@ export async function compressJpeg(file: File): Promise<string> {
     const image = new Image();
     image.src = objectUrl;
     await image.decode();
-    const ratio = Math.min(1, 880 / Math.max(image.width, image.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(image.width * ratio));
-    canvas.height = Math.max(1, Math.round(image.height * ratio));
-    canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.74);
-  } catch {
+    let blob = await encodeCanvasJpeg(image, 1280, 0.72);
+    if (blob.size > 260 * 1024) {
+      blob = await encodeCanvasJpeg(image, 1024, 0.58);
+    }
+    const dataUrl = await blobToDataUrl(blob);
+    return { blob, dataUrl };
+  } catch (err) {
+    if (err instanceof Error && err.message) throw err;
     throw new Error("有照片无法读取，请改用 JPG 或 PNG。");
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+export async function compressJpeg(file: File): Promise<string> {
+  const { dataUrl } = await compressJpegBlob(file);
+  return dataUrl;
+}
+
+export async function uploadCompressedPhoto(file: File): Promise<string> {
+  const { blob, dataUrl } = await compressJpegBlob(file);
+  if (!getAccountName() || (typeof navigator !== "undefined" && !navigator.onLine)) {
+    return dataUrl;
+  }
+  const res = await apiFetch("api/photos", {
+    method: "POST",
+    headers: { "Content-Type": "image/jpeg" },
+    body: blob,
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || "照片上传失败，请稍后重试。");
+  }
+  const payload = (await res.json()) as { url: string };
+  return payload.url;
 }
 
 export function computeStockBalance(db: OpsDatabase): Map<string, number> {
@@ -208,6 +295,10 @@ export function computeReminders(db: OpsDatabase): ReminderItem[] {
 interface OpsContextValue {
   db: OpsDatabase;
   accountName?: string;
+  currentUser: PlatformUser | null;
+  syncStatus: SyncStatus;
+  lastSyncedAt: number | null;
+  refreshFromServer: (silent?: boolean) => Promise<void>;
   tech: string;
   setTech: (next: string) => void;
   online: boolean;
@@ -256,12 +347,35 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const [online, setOnline] = useState<boolean>(() =>
     typeof navigator === "undefined" ? true : navigator.onLine
   );
+  const [currentUser, setCurrentUser] = useState<PlatformUser | null>(() =>
+    accountName
+      ? {
+          username: accountName,
+          displayName: accountName,
+          role: getAccountRole(),
+          team: "",
+          active: true,
+          createdAt: 0,
+        }
+      : null
+  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [modal, setModal] = useState<ModalState>({ type: "none" });
   const [toastMessage, setToastMessage] = useState<ToastMessage | null>(null);
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
 
+  const dbRef = useRef<OpsDatabase>(db);
+  const serverVersionRef = useRef<number>(0);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
   const toastTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    dbRef.current = db;
+  }, [db]);
 
   const showToast = useCallback(
     (text: string) => {
@@ -286,25 +400,129 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     }
   }, []);
 
+  const applyRemoteDb = useCallback(
+    (remoteDb: OpsDatabase, version: number, updatedAt?: number) => {
+      const normalized = migrateLifecycle(remoteDb);
+      serverVersionRef.current = version;
+      dbRef.current = normalized;
+      setDb(normalized);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(normalized));
+      } catch {
+        // ignore quota errors on local mirror
+      }
+      if (updatedAt) setLastSyncedAt(updatedAt * 1000);
+      else setLastSyncedAt(Date.now());
+    },
+    [storageKey]
+  );
+
+  const enqueueServerPush = useCallback(
+    (snapshot: OpsDatabase) => {
+      if (!accountName) return;
+      saveChainRef.current = saveChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            setSyncStatus("offline");
+            return;
+          }
+          setSyncStatus("syncing");
+          const res = await apiFetch("api/state", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ baseVersion: serverVersionRef.current, db: snapshot }),
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as { version: number; updatedAt: number };
+            serverVersionRef.current = payload.version;
+            setLastSyncedAt((payload.updatedAt || Math.floor(Date.now() / 1000)) * 1000);
+            setSyncStatus("synced");
+            return;
+          }
+          if (res.status === 409) {
+            const conflict = (await res.json()) as {
+              version: number;
+              updatedAt?: number;
+              db?: OpsDatabase;
+            };
+            if (conflict.db) {
+              applyRemoteDb(conflict.db, conflict.version, conflict.updatedAt);
+            }
+            setSyncStatus("conflict");
+            showToast("其他设备已更新数据，已同步最新版本，请核对后重试。");
+            return;
+          }
+          setSyncStatus("offline");
+        });
+    },
+    [accountName, applyRemoteDb, showToast]
+  );
+
+  const hydratedRef = useRef(false);
+  const modalTypeRef = useRef(modal.type);
+  useEffect(() => {
+    modalTypeRef.current = modal.type;
+  }, [modal.type]);
+
+  const refreshFromServer = useCallback(
+    async (silent = false) => {
+      if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+      try {
+        if (silent && hydratedRef.current) {
+          const verRes = await apiFetch("api/state/version");
+          if (!verRes.ok) return;
+          const verInfo = (await verRes.json()) as { initialized: boolean; version: number };
+          if (verInfo.initialized && verInfo.version === serverVersionRef.current) {
+            return;
+          }
+        }
+        const res = await apiFetch("api/state");
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          initialized: boolean;
+          version: number;
+          updatedAt?: number;
+          db?: OpsDatabase;
+        };
+        if (!data.initialized) {
+          const initial = seedData();
+          applyRemoteDb(initial, 0);
+          hydratedRef.current = true;
+          enqueueServerPush(initial);
+        } else if (data.db) {
+          applyRemoteDb(data.db, data.version, data.updatedAt);
+          hydratedRef.current = true;
+          setSyncStatus("synced");
+          if (!silent) showToast("已同步云端最新数据");
+        }
+      } catch {
+        if (!silent) showToast("同步失败，请检查网络连接。");
+      }
+    },
+    [accountName, applyRemoteDb, enqueueServerPush, showToast]
+  );
+
   const saveChange = useCallback(
     <T,>(mutator: (draft: OpsDatabase) => T): T => {
-      let base = structuredClone(db);
-      try {
-        const latest = localStorage.getItem(storageKey);
-        if (latest) base = migrateLifecycle(JSON.parse(latest) as OpsDatabase);
-      } catch {
-        // ignore
-      }
+      const base = structuredClone(dbRef.current);
       const result = mutator(base);
       try {
         localStorage.setItem(storageKey, JSON.stringify(base));
       } catch {
-        throw new Error("浏览器存储空间不足或写入受限。请减少照片数量后重试。");
+        // non-fatal when synced to server; warn only in offline standalone mode
+        if (!accountName) {
+          throw new Error("浏览器存储空间不足或写入受限。请减少照片数量后重试。");
+        }
       }
+      dbRef.current = base;
       setDb(base);
+      if (accountName) {
+        enqueueServerPush(base);
+      }
       return result;
     },
-    [db, storageKey]
+    [accountName, enqueueServerPush, storageKey]
   );
 
   const transitionTicket = useCallback(
@@ -331,12 +549,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 
   const generatePlans = useCallback(
     (manual = true) => {
-      const candidates = db.plans.filter(
+      const current = dbRef.current;
+      const candidates = current.plans.filter(
         (plan) =>
           plan.active &&
           plan.date <= d(14) &&
-          db.sites.find((s) => s.id === plan.siteId)?.state === "在管" &&
-          !db.tickets.some((ticket) => ticket.planId === plan.id && ticket.occurrence === plan.date)
+          current.sites.find((s) => s.id === plan.siteId)?.state === "在管" &&
+          !current.tickets.some((ticket) => ticket.planId === plan.id && ticket.occurrence === plan.date)
       );
       if (!candidates.length) {
         if (manual) showToast("本轮暂无新工单。同一计划与应做日期只生成一次。");
@@ -371,7 +590,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       });
       if (manual) showToast(t("已生成 {0} 张巡检工单", candidates.length));
     },
-    [db.plans, db.sites, db.tickets, saveChange, showToast, t]
+    [saveChange, showToast, t]
   );
 
   const draftKey = useCallback(
@@ -466,7 +685,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   // Resume offline records when online
   const resumeOffline = useCallback(() => {
     if (!navigator.onLine) return;
-    const queued = db.tickets.filter((ticket) => ticket.offline && ticket.status === "working");
+    const queued = dbRef.current.tickets.filter((ticket) => ticket.offline && ticket.status === "working");
     if (!queued.length) return;
     try {
       saveChange((next) => {
@@ -485,36 +704,85 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     } catch (err) {
       showToast((err as Error).message);
     }
-  }, [db.tickets, saveChange, showToast, t]);
+  }, [saveChange, showToast, t]);
 
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
       resumeOffline();
+      void refreshFromServer(true);
     };
-    const onOffline = () => setOnline(false);
+    const onOffline = () => {
+      setOnline(false);
+      setSyncStatus("offline");
+    };
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     return () => {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [resumeOffline]);
+  }, [refreshFromServer, resumeOffline]);
 
-  // Auto-generate plans once on mount & resume offline if online
+  // Initial server hydration + plan initialization + periodic background sync across devices
   const initOnceRef = useRef(false);
   useEffect(() => {
-    if (initOnceRef.current) return;
-    initOnceRef.current = true;
-    try {
-      generatePlans(false);
-    } catch {
-      // ignore
+    if (!accountName) {
+      if (!initOnceRef.current) {
+        initOnceRef.current = true;
+        try {
+          generatePlans(false);
+        } catch {
+          // ignore
+        }
+        if (dbRef.current.tickets.some((ticket) => ticket.offline) && navigator.onLine) {
+          resumeOffline();
+        }
+      }
+      return;
     }
-    if (db.tickets.some((ticket) => ticket.offline) && navigator.onLine) {
-      resumeOffline();
-    }
-  }, [db.tickets, generatePlans, resumeOffline]);
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const meRes = await apiFetch("api/me");
+        if (meRes.ok && !cancelled) {
+          setCurrentUser((await meRes.json()) as PlatformUser);
+        }
+      } catch {
+        // ignore
+      }
+      if (!cancelled) {
+        await refreshFromServer(true);
+      }
+      if (!cancelled && hydratedRef.current && !initOnceRef.current) {
+        initOnceRef.current = true;
+        try {
+          generatePlans(false);
+        } catch {
+          // ignore
+        }
+        if (dbRef.current.tickets.some((ticket) => ticket.offline) && navigator.onLine) {
+          resumeOffline();
+        }
+      }
+    })();
+
+    const onFocus = () => {
+      if (modalTypeRef.current === "none") void refreshFromServer(true);
+    };
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && modalTypeRef.current === "none") {
+        void refreshFromServer(true);
+      }
+    }, 12000);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [accountName, generatePlans, refreshFromServer, resumeOffline]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -537,6 +805,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     () => ({
       db,
       accountName,
+      currentUser,
+      syncStatus,
+      lastSyncedAt,
+      refreshFromServer,
       tech,
       setTech,
       online,
@@ -566,6 +838,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [
       db,
       accountName,
+      currentUser,
+      syncStatus,
+      lastSyncedAt,
+      refreshFromServer,
       tech,
       setTech,
       online,

@@ -19,6 +19,7 @@ import { PlansPage } from "@/pages/PlansPage";
 import { DispatchPage } from "@/pages/DispatchPage";
 import { AssetsPage } from "@/pages/AssetsPage";
 import { ReportsPage } from "@/pages/ReportsPage";
+import { UsersPage } from "@/pages/UsersPage";
 import { PrdPage } from "@/pages/PrdPage";
 import { FieldMobilePage } from "@/pages/FieldMobilePage";
 
@@ -51,6 +52,8 @@ const PageView: React.FC = () => {
       return <AssetsPage />;
     case "reports":
       return <ReportsPage />;
+    case "users":
+      return <UsersPage />;
     case "prd":
       return <PrdPage />;
     case "field":

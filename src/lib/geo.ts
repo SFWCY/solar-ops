@@ -9,6 +9,7 @@ import {
 import type {
   BadgeTone,
   ConstructionJob,
+  ConstructionStageEntry,
   MapItem,
   OpsDatabase,
   Site,
@@ -67,8 +68,57 @@ export function isSafePhotoSrc(src: string | undefined | null): boolean {
   if (!src || typeof src !== "string") return false;
   return (
     /^\.\/photos\/[a-z0-9-]+\.jpg$/i.test(src) ||
+    /^\.\/api\/photos\/[0-9a-f]{24}\.jpg$/i.test(src) ||
     /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(src)
   );
+}
+
+export function isDemoPhotoSrc(src: string | undefined | null): boolean {
+  return Boolean(src && /^\.\/photos\/[a-z0-9-]+\.jpg$/i.test(src));
+}
+
+export interface StagePhotoItem {
+  src: string;
+  evidence?: string;
+  demo?: boolean;
+}
+
+export function collectStagePhotos(
+  entry: ConstructionStageEntry | undefined,
+  stageIdx?: number
+): StagePhotoItem[] {
+  if (!entry) return [];
+  const items: StagePhotoItem[] = [];
+  const seen = new Set<string>();
+  const evidenceList =
+    stageIdx !== undefined && buildStages[stageIdx] ? buildStages[stageIdx].evidence : entry.evidence || [];
+
+  for (const ev of evidenceList) {
+    for (const src of entry.evidencePhotos?.[ev] || []) {
+      if (!isSafePhotoSrc(src)) continue;
+      seen.add(src);
+      items.push({ src, evidence: ev, demo: isDemoPhotoSrc(src) });
+    }
+  }
+  for (const src of entry.photos || []) {
+    if (!isSafePhotoSrc(src) || seen.has(src)) continue;
+    seen.add(src);
+    items.push({ src, demo: isDemoPhotoSrc(src) });
+  }
+  if (entry.sample && !seen.has("./photos/roof-install.jpg")) {
+    items.push({ src: "./photos/roof-install.jpg", demo: true });
+  }
+  return items;
+}
+
+export function collectJobPhotoCount(job: ConstructionJob | undefined): number {
+  if (!job) return 0;
+  const docCount = Object.values(job.survey?.docPhotos || {}).filter((src) => isSafePhotoSrc(src)).length;
+  const stageCount = (job.entries || []).reduce(
+    (sum, entry) => sum + collectStagePhotos(entry, entry.stage).length,
+    0
+  );
+  return docCount + stageCount;
 }
 
 export function formatRemainingTerm(
