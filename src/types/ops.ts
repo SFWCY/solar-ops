@@ -60,6 +60,7 @@ export interface TicketLogEntry {
 
 export interface Ticket {
   id: string;
+  uid?: string;
   siteId: string;
   title: string;
   type: string;
@@ -147,6 +148,7 @@ export interface ConstructionStageEntry {
   evidencePhotos?: Record<string, string[]>;
   sample?: boolean;
   updated?: string;
+  version?: number;
 }
 
 export interface PlatformUser {

@@ -535,11 +535,19 @@ export const FieldWorkModal: React.FC = () => {
   const [uploadingCount, setUploadingCount] = useState(0);
   const [saving, setSaving] = useState(false);
   const sessionRef = useRef(0);
+  const submittingRef = useRef(false);
+  const requestIdRef = useRef("");
 
   useEffect(() => {
     sessionRef.current += 1;
+    submittingRef.current = false;
     setUploadingCount(0);
+    setSaving(false);
     if (!open || !ticket) return;
+    requestIdRef.current =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const draft = getDraft(ticket.id);
     const isLegacyDraft = Boolean(draft && draft.version !== 2 && ticket.checks.length > 0);
     setLegacyDraftHint(isLegacyDraft);
@@ -593,7 +601,7 @@ export const FieldWorkModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (uploadingCount > 0 || saving) return;
+    if (uploadingCount > 0 || saving || submittingRef.current) return;
     setError("");
     if (
       ticket.checks.length > 0 &&
@@ -606,11 +614,14 @@ export const FieldWorkModal: React.FC = () => {
       setError(t("请填写发现的问题与处理结果。"));
       return;
     }
+    submittingRef.current = true;
     setSaving(true);
     try {
       const isOnline = typeof navigator === "undefined" || navigator.onLine;
       if (isOnline) {
         await apiMutate(`api/tickets/${encodeURIComponent(ticket.id)}/work`, "POST", {
+          ticketUid: ticket.uid,
+          requestId: requestIdRef.current,
           notes: notes.trim(),
           photos,
           results,
@@ -619,10 +630,15 @@ export const FieldWorkModal: React.FC = () => {
       } else {
         queueOfflineWork({
           ticketId: ticket.id,
+          ticketUid: ticket.uid,
+          siteId: ticket.siteId,
+          ticketTitle: ticket.title,
+          requestId: requestIdRef.current,
           notes: notes.trim(),
           photos,
           results,
           alertFollowup,
+          status: "pending",
         });
       }
       clearDraft(ticket.id);
@@ -635,6 +651,7 @@ export const FieldWorkModal: React.FC = () => {
     } catch (err) {
       setError(t((err as Error).message));
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };

@@ -117,6 +117,8 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
     currentUser,
     syncStatus,
     offlinePendingCount,
+    offlineConflictCount,
+    legacyV17Records,
     refreshFromServer,
     reminders,
     stockAlerts,
@@ -261,10 +263,31 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
           <button
             type="button"
             onClick={() => setModal({ type: "demo-info" })}
-            className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs text-slate-500 transition-colors hover:bg-slate-100/70 hover:text-slate-800"
+            className={cn(
+              "flex h-8 w-full items-center justify-between gap-2 rounded-md px-2.5 text-left text-xs transition-colors",
+              offlineConflictCount > 0 || legacyV17Records.length > 0
+                ? "bg-amber-50 text-amber-900 hover:bg-amber-100"
+                : "text-slate-500 hover:bg-slate-100/70 hover:text-slate-800"
+            )}
           >
-            <span className="h-2 w-2 rounded-full bg-amber-400" />
-            <span>{t("演示数据")}</span>
+            <span className="flex items-center gap-2">
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full",
+                  offlineConflictCount > 0
+                    ? "bg-rose-500"
+                    : legacyV17Records.length > 0
+                      ? "bg-amber-500"
+                      : "bg-amber-400"
+                )}
+              />
+              <span>{t("数据管理")}</span>
+            </span>
+            {(offlineConflictCount > 0 || legacyV17Records.length > 0) && (
+              <span className="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
+                {fmt(offlineConflictCount + legacyV17Records.length)}
+              </span>
+            )}
           </button>
         </div>
       </aside>
@@ -324,38 +347,50 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
             {accountName && (
               <button
                 type="button"
-                onClick={() => void refreshFromServer(false)}
-                title={t("点击立即刷新服务端数据")}
+                onClick={() =>
+                  offlineConflictCount > 0 || legacyV17Records.length > 0
+                    ? setModal({ type: "demo-info" })
+                    : void refreshFromServer(false)
+                }
+                title={
+                  offlineConflictCount > 0 || legacyV17Records.length > 0
+                    ? t("查看并核对本地冲突或遗留离线记录")
+                    : t("点击立即刷新服务端数据")
+                }
                 className={cn(
                   "hidden h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors sm:inline-flex",
-                  syncStatus === "synced" && offlinePendingCount === 0
+                  syncStatus === "synced" && offlinePendingCount === 0 && offlineConflictCount === 0 && legacyV17Records.length === 0
                     ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
-                    : syncStatus === "syncing"
-                      ? "border-sky-200 bg-sky-50 text-sky-700"
-                      : syncStatus === "error"
-                        ? "border-rose-200 bg-rose-50 text-rose-700"
+                    : offlineConflictCount > 0 || syncStatus === "error"
+                      ? "border-rose-200 bg-rose-50 text-rose-700"
+                      : syncStatus === "syncing"
+                        ? "border-sky-200 bg-sky-50 text-sky-700"
                         : "border-amber-200 bg-amber-50 text-amber-700"
                 )}
               >
                 {syncStatus === "syncing" ? (
                   <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : syncStatus === "offline" || syncStatus === "error" || offlinePendingCount > 0 ? (
+                ) : syncStatus === "offline" || syncStatus === "error" || offlinePendingCount > 0 || offlineConflictCount > 0 ? (
                   <CloudOff className="h-3.5 w-3.5" />
                 ) : (
                   <Cloud className="h-3.5 w-3.5" />
                 )}
                 <span className="hidden lg:inline">
-                  {offlinePendingCount > 0
-                    ? `${t("离线待传")} (${fmt(offlinePendingCount)})`
-                    : t(
-                        syncStatus === "synced"
-                          ? "云端已同步"
-                          : syncStatus === "syncing"
-                            ? "正在同步"
-                            : syncStatus === "error"
-                              ? "保存受阻"
-                              : "离线模式"
-                      )}
+                  {offlineConflictCount > 0
+                    ? `${t("冲突待核对")} (${fmt(offlineConflictCount)})`
+                    : legacyV17Records.length > 0
+                      ? `${t("旧版待处理")} (${fmt(legacyV17Records.length)})`
+                      : offlinePendingCount > 0
+                        ? `${t("离线待传")} (${fmt(offlinePendingCount)})`
+                        : t(
+                            syncStatus === "synced"
+                              ? "云端已同步"
+                              : syncStatus === "syncing"
+                                ? "正在同步"
+                                : syncStatus === "error"
+                                  ? "保存受阻"
+                                  : "离线模式"
+                          )}
                 </span>
               </button>
             )}

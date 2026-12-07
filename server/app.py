@@ -318,10 +318,16 @@ def get_state():
     if err:
         return err
     conn = db_conn()
-    initialized, revision = store.get_meta_status(conn)
-    if not initialized:
-        return jsonify({"initialized": False, "revision": revision, "db": None})
-    return jsonify({"initialized": True, "revision": revision, "db": store.load_full_workspace(conn)})
+    conn.execute("BEGIN DEFERRED")
+    try:
+        initialized, revision = store.get_meta_status(conn)
+        if not initialized:
+            return jsonify({"initialized": False, "revision": revision, "db": None})
+        payload = store.load_full_workspace(conn)
+        return jsonify({"initialized": True, "revision": revision, "db": payload})
+    finally:
+        if conn.in_transaction:
+            conn.execute("COMMIT")
 
 
 @app.get(PREFIX + "api/state/version")
@@ -1037,10 +1043,20 @@ def save_construction_stage(site_id, stage_index):
         if not notes or not store.valid_date(date) or date > store.today_bangkok():
             raise ApiError(400, "invalid_stage_entry", "请填写说明和实际记录日期。")
 
+        expected_ver = body.get("expectedVersion")
         existing_entry = conn.execute(
-            "SELECT photos_json, evidence_photos_json FROM construction_stage_entries WHERE site_id=? AND stage=?",
+            "SELECT photos_json, evidence_photos_json, version FROM construction_stage_entries WHERE site_id=? AND stage=?",
             (site_id, stage_index),
         ).fetchone()
+        current_ver = int(existing_entry["version"] or 1) if existing_entry else 0
+        if expected_ver is not None:
+            if not isinstance(expected_ver, int) or isinstance(expected_ver, bool) or expected_ver != current_ver:
+                raise ApiError(
+                    409,
+                    "stage_conflict",
+                    "该施工阶段已被他人更新，请先核对最新照片和说明后再合并保存。",
+                )
+
         old_pids = set()
         if existing_entry:
             old_pids.update(store._extract_photo_ids_from_value(json.loads(existing_entry["photos_json"] or "[]")))
@@ -1058,12 +1074,13 @@ def save_construction_stage(site_id, stage_index):
             if isinstance(v, list) and len(v) > 0
         }
         updated_str = store.today_bangkok() if existing_entry else ""
+        next_ver = current_ver + 1 if existing_entry else 1
         conn.execute(
             """
             INSERT INTO construction_stage_entries (
                 site_id, stage, date, author, notes, photos_json,
-                evidence_json, evidence_photos_json, sample, updated
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                evidence_json, evidence_photos_json, sample, updated, version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(site_id, stage) DO UPDATE SET
                 date=excluded.date,
                 author=excluded.author,
@@ -1072,7 +1089,8 @@ def save_construction_stage(site_id, stage_index):
                 evidence_json=excluded.evidence_json,
                 evidence_photos_json=excluded.evidence_photos_json,
                 sample=excluded.sample,
-                updated=excluded.updated
+                updated=excluded.updated,
+                version=excluded.version
             """,
             (
                 site_id,
@@ -1085,6 +1103,7 @@ def save_construction_stage(site_id, stage_index):
                 json.dumps(clean_ev_photos, ensure_ascii=False),
                 1 if sample else 0,
                 updated_str,
+                next_ver,
             ),
         )
         if advance:
@@ -1092,7 +1111,7 @@ def save_construction_stage(site_id, stage_index):
         if stage_index == 2:
             conn.execute("UPDATE sites SET date=? WHERE id=?", (date, site_id))
         rev = store.bump_revision(conn)
-        return {"ok": True, "revision": rev}, 200
+        return {"ok": True, "version": next_ver, "revision": rev}, 200
 
     return run_write_tx(_handle)
 
@@ -1178,20 +1197,22 @@ def create_ticket():
         review = bool(body.get("review")) or priority == "紧急"
         checks = list(store.DEFAULT_CHECKS) if tk_type == "定期巡检" else []
         tk_id = store.next_entity_id(conn, "tickets", "WO-", 1048)
+        tk_uid = secrets.token_hex(12)
         now_str = store.now_iso()
         log_entries = [{"label": f"建立工单 · {source}", "at": now_str}]
         status = "assigned" if owner else "new"
         conn.execute(
             """
             INSERT INTO tickets (
-                id, seq, site_id, title, type, priority, status, resume_status,
+                id, uid, seq, site_id, title, type, priority, status, resume_status,
                 owner, due, description, created, source, checks_json, results_json,
                 photos_json, review, log_json, notes, completed, parent, plan_id,
                 occurrence, followup_needed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, '', '', ?, '', '', 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, '', '', ?, '', '', 0)
             """,
             (
                 tk_id,
+                tk_uid,
                 store.next_seq(conn, "tickets"),
                 site_id,
                 title,
@@ -1268,9 +1289,23 @@ def transition_ticket(ticket_id):
         reason = str(body.get("reason") or "").strip()[:500]
         if target not in store.VALID_TICKET_STATUSES:
             raise ApiError(400, "invalid_status", "无效的工单状态。")
-        allowed = {"assigned": {"working"}, "review": {"done"}, "paused": {"new", "assigned", "working"}}
-        if not reason and target not in allowed.get(tk["status"], set()):
-            raise ApiError(409, "invalid_transition", "当前工单状态已变化，请刷新后重试。")
+        allowed_no_reason = {
+            "assigned": {"working"},
+            "review": {"done"},
+            "paused": {"new", "assigned", "working"},
+        }
+        allowed_with_reason = {
+            "new": {"paused", "cancelled"},
+            "assigned": {"working", "paused", "cancelled"},
+            "working": {"paused", "cancelled"},
+            "paused": {"new", "assigned", "working", "cancelled"},
+            "review": {"done", "working", "assigned", "cancelled"},
+            "done": {"working", "assigned", "new"},
+            "cancelled": {"assigned", "new"},
+        }
+        allowed_targets = allowed_with_reason.get(tk["status"], set()) if reason else allowed_no_reason.get(tk["status"], set())
+        if target not in allowed_targets:
+            raise ApiError(409, "invalid_transition", "当前工单状态不支持该流转，请刷新后重试。")
 
         status_was = tk["status"]
         resume_status = status_was if target == "paused" else tk["resume_status"]
@@ -1300,9 +1335,18 @@ def transition_ticket(ticket_id):
 @app.post(PREFIX + "api/tickets/<ticket_id>/work")
 def submit_ticket_work(ticket_id):
     def _handle(conn, _user, body):
+        req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
+        endpoint_key = f"ticket_work:{ticket_id}"
+        if req_key:
+            cached = store.get_idempotent_response(conn, req_key, endpoint_key)
+            if cached:
+                return cached
         tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
         if not tk:
             raise ApiError(404, "not_found", "工单不存在。")
+        ticket_uid = str(body.get("ticketUid") or "").strip()
+        if ticket_uid and ticket_uid != (tk["uid"] or ""):
+            raise ApiError(409, "ticket_mismatch", "原工单已失效或工作区已重置，离线记录未写入新工单。")
         if tk["status"] != "working":
             raise ApiError(409, "invalid_status", "当前工单状态已变化，请刷新后重试。")
         notes = str(body.get("notes") or "").strip()[:1200]
@@ -1355,7 +1399,10 @@ def submit_ticket_work(ticket_id):
             ),
         )
         rev = store.bump_revision(conn)
-        return {"ok": True, "status": target, "revision": rev}, 200
+        resp = {"ok": True, "status": target, "revision": rev, "ticketUid": tk["uid"] or ""}
+        if req_key:
+            store.save_idempotent_response(conn, req_key, endpoint_key, 200, resp)
+        return resp, 200
 
     return run_write_tx(_handle)
 
@@ -1465,20 +1512,22 @@ def generate_due_plans():
                 "SELECT type, items_json FROM inspection_templates WHERE id=?", (plan["template"],)
             ).fetchone()
             tk_id = store.next_entity_id(conn, "tickets", "WO-", 1048)
+            tk_uid = secrets.token_hex(12)
             checks_json = tpl["items_json"] if tpl else json.dumps(store.DEFAULT_CHECKS, ensure_ascii=False)
             tk_type = tpl["type"] if tpl else "定期巡检"
             status = "assigned" if plan["owner"] else "new"
             conn.execute(
                 """
                 INSERT INTO tickets (
-                    id, seq, site_id, title, type, priority, status, resume_status,
+                    id, uid, seq, site_id, title, type, priority, status, resume_status,
                     owner, due, description, created, source, checks_json, results_json,
                     photos_json, review, log_json, notes, completed, parent, plan_id,
                     occurrence, followup_needed
-                ) VALUES (?, ?, ?, ?, ?, '普通', ?, '', ?, ?, ?, ?, '巡检计划', ?, NULL, '[]', 0, ?, '', '', '', ?, ?, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, '普通', ?, '', ?, ?, ?, ?, '巡检计划', ?, NULL, '[]', 0, ?, '', '', '', ?, ?, 0)
                 """,
                 (
                     tk_id,
+                    tk_uid,
                     store.next_seq(conn, "tickets"),
                     plan["site_id"],
                     plan["name"],
@@ -1593,12 +1642,17 @@ def update_sku(sku_id):
 @app.post(PREFIX + "api/stock-moves/receive")
 def receive_stock():
     def _handle(conn, _user, body):
+        req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
+        if req_key:
+            cached = store.get_idempotent_response(conn, req_key, "stock_receive")
+            if cached:
+                return cached
         sku_id = str(body.get("sku") or "").strip().upper()
         qty = body.get("qty")
         date = str(body.get("date") or "").strip()
         operator = str(body.get("operator") or "").strip()
         notes = str(body.get("notes") or "").strip()[:400]
-        if not isinstance(qty, int) or qty <= 0 or not store.valid_date(date) or date > store.today_bangkok():
+        if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0 or not store.valid_date(date) or date > store.today_bangkok():
             raise ApiError(400, "invalid_receive", "请填写有效的进货日期和数量。")
         if not conn.execute("SELECT 1 FROM skus WHERE id=?", (sku_id,)).fetchone():
             raise ApiError(404, "invalid_sku", "该型号不可用。")
@@ -1612,7 +1666,10 @@ def receive_stock():
         )
         conn.execute("INSERT INTO stock_move_lines (move_id, sku_id, qty) VALUES (?, ?, ?)", (move_id, sku_id, qty))
         rev = store.bump_revision(conn)
-        return {"id": move_id, "revision": rev}, 201
+        resp = {"id": move_id, "revision": rev}
+        if req_key:
+            store.save_idempotent_response(conn, req_key, "stock_receive", 201, resp)
+        return resp, 201
 
     return run_write_tx(_handle)
 
@@ -1620,11 +1677,17 @@ def receive_stock():
 @app.post(PREFIX + "api/stock-moves/issue")
 def issue_stock():
     def _handle(conn, _user, body):
+        req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
+        if req_key:
+            cached = store.get_idempotent_response(conn, req_key, "stock_issue")
+            if cached:
+                return cached
         install_date = str(body.get("installDate") or "").strip()
         out_date = str(body.get("date") or "").strip()
         team = str(body.get("team") or "").strip()
         operator = str(body.get("operator") or "").strip()
         notes = str(body.get("notes") or "").strip()[:400]
+        expected_batch = body.get("expectedBatch")
         expected_sites = body.get("expectedSiteIds")
         if not store.valid_date(install_date) or not store.valid_date(out_date) or out_date > store.today_bangkok():
             raise ApiError(400, "invalid_issue", "请填写有效的实际出库日期。")
@@ -1645,7 +1708,15 @@ def issue_stock():
             raise ApiError(409, "empty_batch", "该日没有待发料住户。")
 
         batch = [(r["site_id"], r["kit_id"]) for r in rows]
-        if isinstance(expected_sites, list):
+        if isinstance(expected_batch, list):
+            confirmed = sorted(
+                (str(item.get("siteId") or ""), str(item.get("kitId") or ""))
+                for item in expected_batch
+                if isinstance(item, dict)
+            )
+            if confirmed != sorted(batch):
+                raise ApiError(409, "batch_changed", "待发料住户或套件规格已变化，请重新核对后再确认出库。")
+        elif isinstance(expected_sites, list):
             if sorted(str(s) for s in expected_sites) != sorted(sid for sid, _ in batch):
                 raise ApiError(409, "batch_changed", "安装计划或发料状态已变化，请重新核对后提交。")
 
@@ -1676,7 +1747,10 @@ def issue_stock():
             conn.execute("INSERT INTO stock_move_sites (move_id, site_id) VALUES (?, ?)", (move_id, sid))
 
         rev = store.bump_revision(conn)
-        return {"id": move_id, "issuedCount": len(batch), "revision": rev}, 201
+        resp = {"id": move_id, "issuedCount": len(batch), "revision": rev}
+        if req_key:
+            store.save_idempotent_response(conn, req_key, "stock_issue", 201, resp)
+        return resp, 201
 
     return run_write_tx(_handle)
 
@@ -1778,10 +1852,23 @@ def create_user():
             "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
             (display_name,),
         ).fetchone()[0]
-        if same_count > 1:
+        uname_matches_other_disp = conn.execute(
+            "SELECT TRIM(display_name) AS d FROM users WHERE LOWER(TRIM(display_name))=LOWER(?) AND username!=?",
+            (username, username),
+        ).fetchone()
+        disp_matches_other_uname = conn.execute(
+            "SELECT 1 FROM users WHERE LOWER(username)=LOWER(?) AND username!=?",
+            (display_name, username),
+        ).fetchone()
+        if same_count > 1 or disp_matches_other_uname:
             conn.execute(
                 "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
                 (display_name, now_ts),
+            )
+        if uname_matches_other_disp and uname_matches_other_disp["d"]:
+            conn.execute(
+                "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                (uname_matches_other_disp["d"], now_ts),
             )
         row = conn.execute(
             "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
@@ -1832,13 +1919,17 @@ def update_user(username):
 
         if old_display != display_name and old_display != target_name:
             already_amb = conn.execute(
-                "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?", (old_display,)
+                "SELECT 1 FROM ambiguous_legacy_names WHERE LOWER(legacy_name)=LOWER(?)", (old_display,)
+            ).fetchone()
+            username_conflict = conn.execute(
+                "SELECT 1 FROM users WHERE LOWER(username)=LOWER(?) AND username!=?",
+                (old_display, target_name),
             ).fetchone()
             matches_count = conn.execute(
                 "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
                 (old_display,),
             ).fetchone()[0]
-            if already_amb or matches_count > 1:
+            if already_amb or matches_count > 1 or username_conflict:
                 ambiguous_legacy = True
                 conn.execute(
                     "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
@@ -1860,7 +1951,7 @@ def update_user(username):
                 if migrated_count > 0:
                     store.bump_revision(conn)
         elif conn.execute(
-            "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?", (display_name,)
+            "SELECT 1 FROM ambiguous_legacy_names WHERE LOWER(legacy_name)=LOWER(?)", (display_name,)
         ).fetchone():
             ambiguous_legacy = True
 
@@ -1872,7 +1963,11 @@ def update_user(username):
             "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
             (display_name,),
         ).fetchone()[0]
-        if new_same_count > 1:
+        new_uname_conflict = conn.execute(
+            "SELECT 1 FROM users WHERE LOWER(username)=LOWER(?) AND username!=?",
+            (display_name, target_name),
+        ).fetchone()
+        if new_same_count > 1 or new_uname_conflict:
             ambiguous_legacy = True
             conn.execute(
                 "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",

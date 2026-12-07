@@ -96,6 +96,13 @@ export const DemoInfoModal: React.FC = () => {
     closeModal,
     currentUser,
     offlinePendingCount,
+    offlineConflictCount,
+    offlineWorkEntries,
+    discardOfflineWork,
+    exportOfflineWork,
+    legacyV17Records,
+    exportLegacyV17Record,
+    dismissLegacyV17Record,
     resetWorkspace,
     showToast,
   } = useOps();
@@ -134,9 +141,83 @@ export const DemoInfoModal: React.FC = () => {
           {t("业务台账已全面接入服务端 SQLite 关系数据库，所有站点、勘查、施工、工单与仓库流水均按事务独立落盘并实时共享。初始站点和工单为虚构演示数据，管理员可在下方重置为空白生产台账。")}
         </Callout>
 
-        {offlinePendingCount > 0 && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-800">
-            {t("当前本机有 {0} 张工单的离线现场记录待联网同步。", fmt(offlinePendingCount))}
+        {(offlinePendingCount > 0 || offlineConflictCount > 0) && (
+          <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-900">
+            <div className="font-semibold">
+              {offlineConflictCount > 0
+                ? t("离线待传 {0} 条 · 冲突待核对 {1} 条", fmt(offlinePendingCount), fmt(offlineConflictCount))
+                : t("当前本机有 {0} 张工单的离线现场记录待联网同步。", fmt(offlinePendingCount))}
+            </div>
+            <div className="space-y-1.5">
+              {offlineWorkEntries.map((entry) => (
+                <div
+                  key={entry.ticketId}
+                  className="rounded border border-amber-200/80 bg-white/90 p-2 text-[11px] text-slate-700"
+                >
+                  <div className="flex items-center justify-between gap-2 font-medium text-slate-900">
+                    <span>
+                      {entry.ticketId}
+                      {entry.ticketTitle ? ` · ${entry.ticketTitle}` : ""}
+                    </span>
+                    <Badge tone={entry.status === "conflict" ? "rose" : "amber"}>
+                      {entry.status === "conflict" ? t("冲突待核对") : t("待同步")}
+                    </Badge>
+                  </div>
+                  {entry.conflictReason && (
+                    <div className="mt-1 text-rose-700">{t(entry.conflictReason)}</div>
+                  )}
+                  <div className="mt-1 line-clamp-2 text-slate-600">{entry.notes}</div>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => exportOfflineWork(entry.ticketId)}
+                    >
+                      {t("导出备份 JSON")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => discardOfflineWork(entry.ticketId)}
+                    >
+                      {t("移除记录")}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {legacyV17Records.length > 0 && (
+          <div className="space-y-2 rounded-lg border border-sky-200 bg-sky-50/70 p-3 text-xs text-sky-900">
+            <div className="font-semibold">
+              {t("检测到 {0} 份旧版本遗留离线缓存，可导出留档或清理。", fmt(legacyV17Records.length))}
+            </div>
+            {legacyV17Records.map((rec) => (
+              <div
+                key={rec.storageKey}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-sky-200 bg-white/90 px-2.5 py-2 text-[11px]"
+              >
+                <span className="font-medium text-slate-800">{t(rec.label)}</span>
+                <div className="flex gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => exportLegacyV17Record(rec.storageKey)}
+                  >
+                    {t("导出 JSON")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => dismissLegacyV17Record(rec.storageKey)}
+                  >
+                    {t("清理旧缓存")}
+                  </Button>
+                </div>
+              </div>
+            ))}
           </div>
         )}
 

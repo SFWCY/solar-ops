@@ -38,11 +38,24 @@ export interface StaffDirectoryEntry {
 
 export interface OfflineWorkEntry {
   ticketId: string;
+  ticketUid?: string;
+  siteId?: string;
+  ticketTitle?: string;
+  requestId: string;
   notes: string;
   photos: string[];
   results: string[];
   alertFollowup: boolean;
   savedAt: number;
+  status?: "pending" | "conflict";
+  conflictReason?: string;
+}
+
+export interface LegacyPendingRecord {
+  storageKey: string;
+  label: string;
+  rawJson: string;
+  savedAt?: number;
 }
 
 export type SyncStatus = "synced" | "syncing" | "offline" | "error";
@@ -150,11 +163,61 @@ function readOfflineWorkMap(offlineKey: string): Record<string, OfflineWorkEntry
 
 function writeOfflineWorkMap(offlineKey: string, next: Record<string, OfflineWorkEntry>) {
   if (!offlineKey) return;
-  if (Object.keys(next).length === 0) {
-    localStorage.removeItem(offlineKey);
-  } else {
-    localStorage.setItem(offlineKey, JSON.stringify(next));
+  try {
+    if (Object.keys(next).length === 0) {
+      localStorage.removeItem(offlineKey);
+    } else {
+      localStorage.setItem(offlineKey, JSON.stringify(next));
+    }
+  } catch {
+    throw new Error("浏览器本地存储空间不足，无法保存离线记录，请清理空间后重试。");
   }
+}
+
+function scanLegacyV17Records(accountName?: string): LegacyPendingRecord[] {
+  if (!accountName || typeof localStorage === "undefined") return [];
+  const prefixes = [
+    `rixun-pending-sync-v1:${accountName}`,
+    `rixun-conflict-backups-v1:${accountName}`,
+  ];
+  const results: LegacyPendingRecord[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (!k || !prefixes.some((p) => k.startsWith(p))) continue;
+      const raw = localStorage.getItem(k);
+      if (!raw || raw === "[]" || raw === "{}") continue;
+      let savedAt: number | undefined;
+      try {
+        const parsed = JSON.parse(raw) as { savedAt?: number } | Array<{ savedAt?: number }>;
+        if (Array.isArray(parsed) && parsed.length === 0) continue;
+        if (!Array.isArray(parsed) && typeof parsed?.savedAt === "number") savedAt = parsed.savedAt;
+      } catch {
+        // keep raw text exportable
+      }
+      results.push({
+        storageKey: k,
+        label: k.includes("conflict-backups") ? "v17 冲突备份快照" : "v17 待同步工作区队列",
+        rawJson: raw,
+        savedAt,
+      });
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return results;
+}
+
+function downloadJsonFile(filename: string, content: string) {
+  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function encodeCanvasJpeg(
@@ -343,6 +406,13 @@ interface OpsContextValue {
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
   offlinePendingCount: number;
+  offlineConflictCount: number;
+  offlineWorkEntries: OfflineWorkEntry[];
+  discardOfflineWork: (ticketId: string) => void;
+  exportOfflineWork: (ticketId: string) => void;
+  legacyV17Records: LegacyPendingRecord[];
+  exportLegacyV17Record: (storageKey: string) => void;
+  dismissLegacyV17Record: (storageKey: string) => void;
   refreshFromServer: (silent?: boolean) => Promise<void>;
   resetWorkspace: (mode?: "blank" | "uninitialized") => Promise<void>;
   apiMutate: <T = Record<string, unknown>>(
@@ -395,6 +465,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const [offlineWorkMap, setOfflineWorkMap] = useState<Record<string, OfflineWorkEntry>>(() =>
     readOfflineWorkMap(offlineKey)
   );
+  const [legacyV17Records, setLegacyV17Records] = useState<LegacyPendingRecord[]>(() =>
+    scanLegacyV17Records(accountName)
+  );
   const [tech, setTechState] = useState<string>(() => {
     try {
       return localStorage.getItem("rixun-tech") || "";
@@ -430,6 +503,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const serverRevisionRef = useRef<number>(0);
   const hydratedRef = useRef<boolean>(false);
   const bootstrapLockRef = useRef<boolean>(false);
+  const lastRemoteDbRef = useRef<OpsDatabase | null>(null);
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
   const toastTimerRef = useRef<number | undefined>(undefined);
   const modalTypeRef = useRef(modal.type);
@@ -467,7 +541,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       ...rawDb,
       tickets: rawDb.tickets.map((tk) => {
         const queued = offlineWorkMap[tk.id];
-        if (!queued) return tk;
+        if (!queued || queued.status === "conflict" || (queued.ticketUid && tk.uid && queued.ticketUid !== tk.uid)) {
+          return tk;
+        }
         return {
           ...tk,
           notes: queued.notes,
@@ -484,6 +560,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       const normalized = migrateLifecycle(remoteDb);
       serverRevisionRef.current = revision;
       hydratedRef.current = true;
+      lastRemoteDbRef.current = normalized;
       setRawDb(normalized);
       setLastSyncedAt(Date.now());
       try {
@@ -633,7 +710,16 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       if (!offlineKey) return;
       const next = {
         ...readOfflineWorkMap(offlineKey),
-        [entry.ticketId]: { ...entry, savedAt: Date.now() },
+        [entry.ticketId]: {
+          ...entry,
+          requestId:
+            entry.requestId ||
+            (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random().toString(16).slice(2)}`),
+          status: entry.status || "pending",
+          savedAt: Date.now(),
+        },
       };
       writeOfflineWorkMap(offlineKey, next);
       setOfflineWorkMap(next);
@@ -641,12 +727,54 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [offlineKey]
   );
 
+  const discardOfflineWork = useCallback(
+    (ticketId: string) => {
+      if (!offlineKey) return;
+      const current = readOfflineWorkMap(offlineKey);
+      if (!(ticketId in current)) return;
+      const next = { ...current };
+      delete next[ticketId];
+      writeOfflineWorkMap(offlineKey, next);
+      setOfflineWorkMap(next);
+    },
+    [offlineKey]
+  );
+
+  const exportOfflineWork = useCallback(
+    (ticketId: string) => {
+      const current = readOfflineWorkMap(offlineKey);
+      const entry = current[ticketId];
+      if (!entry) return;
+      downloadJsonFile(`offline-work-${ticketId}.json`, JSON.stringify(entry, null, 2));
+    },
+    [offlineKey]
+  );
+
+  const exportLegacyV17Record = useCallback(
+    (k: string) => {
+      const rec = legacyV17Records.find((r) => r.storageKey === k);
+      if (!rec) return;
+      downloadJsonFile(`v17-legacy-pending-${Date.now()}.json`, rec.rawJson);
+    },
+    [legacyV17Records]
+  );
+
+  const dismissLegacyV17Record = useCallback((k: string) => {
+    try {
+      localStorage.removeItem(k);
+    } catch {
+      // ignore
+    }
+    setLegacyV17Records((prev) => prev.filter((r) => r.storageKey !== k));
+  }, []);
+
   const resumeOfflineWork = useCallback(async () => {
     if (!accountName || !offlineKey || (typeof navigator !== "undefined" && !navigator.onLine)) return;
     const currentMap = readOfflineWorkMap(offlineKey);
-    const ids = Object.keys(currentMap);
+    const ids = Object.keys(currentMap).filter((id) => currentMap[id]?.status !== "conflict");
     if (ids.length === 0) return;
     let syncedCount = 0;
+    let conflictCount = 0;
     const workingMap = { ...currentMap };
     for (const id of ids) {
       const item = workingMap[id];
@@ -664,17 +792,34 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            ticketUid: item.ticketUid,
+            requestId: item.requestId,
             notes: item.notes,
             photos: uploadedPhotos,
             results: item.results,
             alertFollowup: item.alertFollowup,
           }),
         });
-        if (res.ok || res.status === 409) {
+        if (res.ok) {
           delete workingMap[id];
           writeOfflineWorkMap(offlineKey, workingMap);
           setOfflineWorkMap({ ...workingMap });
-          if (res.ok) syncedCount += 1;
+          syncedCount += 1;
+        } else if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
+          const errPayload = (await res.json().catch(() => ({}))) as {
+            message?: string;
+            error?: string;
+          };
+          workingMap[id] = {
+            ...item,
+            photos: uploadedPhotos,
+            status: "conflict",
+            conflictReason:
+              errPayload.message || errPayload.error || "工单状态已变化，无法自动提交。",
+          };
+          writeOfflineWorkMap(offlineKey, workingMap);
+          setOfflineWorkMap({ ...workingMap });
+          conflictCount += 1;
         }
       } catch {
         // Keep queued entry for next online attempt
@@ -683,6 +828,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     if (syncedCount > 0) {
       await refreshFromServer(true);
       showToast(t("已恢复 {0} 张工单的离线记录。", syncedCount));
+    } else if (conflictCount > 0) {
+      showToast(t("有 {0} 条离线现场记录存在冲突，已保留在「数据管理」中供核对。", conflictCount));
     }
   }, [accountName, offlineKey, refreshFromServer, showToast, t]);
 
@@ -821,6 +968,26 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [accountName, lang]
   );
 
+  const runAutoDuePlanSweep = useCallback(async () => {
+    const cur = lastRemoteDbRef.current;
+    if (!cur || !accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    const horizon = d(14);
+    const activeSites = new Set(cur.sites.filter((s) => s.state === "在管").map((s) => s.id));
+    const existingKeys = new Set(
+      cur.tickets.filter((tk) => tk.planId && tk.occurrence).map((tk) => `${tk.planId}|${tk.occurrence}`)
+    );
+    const hasDue = cur.plans.some(
+      (pl) =>
+        pl.active &&
+        pl.date <= horizon &&
+        activeSites.has(pl.siteId) &&
+        !existingKeys.has(`${pl.id}|${pl.date}`)
+    );
+    if (hasDue) {
+      await generatePlans(false);
+    }
+  }, [accountName, generatePlans]);
+
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
@@ -828,6 +995,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         await resumeOfflineWork();
         await refreshFromServer(true);
         await reloadStaff();
+        await runAutoDuePlanSweep();
       })();
     };
     const onOffline = () => {
@@ -840,7 +1008,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [refreshFromServer, reloadStaff, resumeOfflineWork]);
+  }, [refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
 
   useEffect(() => {
     if (!accountName) return;
@@ -863,6 +1031,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       if (!cancelled) await reloadStaff();
       if (!cancelled) await refreshFromServer(true);
       if (!cancelled) await resumeOfflineWork();
+      if (!cancelled) await runAutoDuePlanSweep();
     })();
 
     const onFocus = () => {
@@ -882,7 +1051,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [accountName, refreshFromServer, reloadStaff, resumeOfflineWork]);
+  }, [accountName, refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -905,6 +1074,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     };
     const byId = new Map<string, StaffDirectoryEntry>();
     const uniqueNameToUsername = new Map<string, string | null>();
+    const lowerUsernames = new Set(staffList.map((s) => s.username.toLowerCase()));
     for (const s of staffList) {
       const name = (s.displayName || s.username).trim();
       byId.set(s.username, {
@@ -914,7 +1084,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         team: s.team || "",
         username: s.username,
       });
-      if (ambiguousNameSet.has(name)) {
+      const collidesWithOtherUsername =
+        name.toLowerCase() !== s.username.toLowerCase() && lowerUsernames.has(name.toLowerCase());
+      if (ambiguousNameSet.has(name) || collidesWithOtherUsername) {
         uniqueNameToUsername.set(name, null);
       } else if (!uniqueNameToUsername.has(name)) {
         uniqueNameToUsername.set(name, s.username);
@@ -1044,7 +1216,15 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const reminders = useMemo(() => computeReminders(db, todayStr), [db, todayStr]);
   const stockBalance = useMemo(() => computeStockBalance(db), [db]);
   const stockAlerts = useMemo(() => computeStockAlerts(db), [db]);
-  const offlinePendingCount = Object.keys(offlineWorkMap).length;
+  const offlineWorkEntries = useMemo(() => Object.values(offlineWorkMap), [offlineWorkMap]);
+  const offlinePendingCount = useMemo(
+    () => offlineWorkEntries.filter((e) => e.status !== "conflict").length,
+    [offlineWorkEntries]
+  );
+  const offlineConflictCount = useMemo(
+    () => offlineWorkEntries.filter((e) => e.status === "conflict").length,
+    [offlineWorkEntries]
+  );
 
   const value = useMemo<OpsContextValue>(
     () => ({
@@ -1061,6 +1241,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       syncStatus,
       lastSyncedAt,
       offlinePendingCount,
+      offlineConflictCount,
+      offlineWorkEntries,
+      discardOfflineWork,
+      exportOfflineWork,
+      legacyV17Records,
+      exportLegacyV17Record,
+      dismissLegacyV17Record,
       refreshFromServer,
       resetWorkspace,
       apiMutate,
@@ -1104,6 +1291,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       syncStatus,
       lastSyncedAt,
       offlinePendingCount,
+      offlineConflictCount,
+      offlineWorkEntries,
+      discardOfflineWork,
+      exportOfflineWork,
+      legacyV17Records,
+      exportLegacyV17Record,
+      dismissLegacyV17Record,
       refreshFromServer,
       resetWorkspace,
       apiMutate,

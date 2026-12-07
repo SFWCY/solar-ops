@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -274,8 +275,41 @@ def bump_revision(conn: sqlite3.Connection, initialized: bool = True) -> int:
     return next_rev
 
 
+def get_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str):
+    clean = (key or "").strip()[:128]
+    if not clean:
+        return None
+    row = conn.execute(
+        "SELECT status_code, response_json FROM idempotency_keys WHERE key=? AND endpoint=?",
+        (clean, endpoint),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["response_json"]), int(row["status_code"])
+    except Exception:
+        return None
+
+
+def save_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str, status_code: int, payload: dict):
+    clean = (key or "").strip()[:128]
+    if not clean:
+        return
+    now_ts = int(time.time())
+    conn.execute("DELETE FROM idempotency_keys WHERE created_at < ?", (now_ts - 30 * 86400,))
+    conn.execute(
+        """
+        INSERT INTO idempotency_keys (key, endpoint, status_code, response_json, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(key) DO NOTHING
+        """,
+        (clean, endpoint, int(status_code), json.dumps(payload, ensure_ascii=False), now_ts),
+    )
+
+
 def clear_business_tables(conn: sqlite3.Connection, keep_standard_templates: bool = True):
     for tbl in (
+        "idempotency_keys",
         "stock_move_sites",
         "stock_move_lines",
         "stock_moves",
@@ -291,6 +325,10 @@ def clear_business_tables(conn: sqlite3.Connection, keep_standard_templates: boo
         "inspection_templates",
     ):
         conn.execute(f"DELETE FROM {tbl}")
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('workspace_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (secrets.token_hex(12),),
+    )
     if keep_standard_templates:
         total = len(STANDARD_TEMPLATES)
         for idx, tpl in enumerate(STANDARD_TEMPLATES):
@@ -401,8 +439,8 @@ def import_workspace_dict(conn: sqlite3.Connection, db_obj: dict):
                 """
                 INSERT INTO construction_stage_entries (
                     site_id, stage, date, author, notes, photos_json,
-                    evidence_json, evidence_photos_json, sample, updated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    evidence_json, evidence_photos_json, sample, updated, version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     site_id,
@@ -415,6 +453,7 @@ def import_workspace_dict(conn: sqlite3.Connection, db_obj: dict):
                     json.dumps(entry.get("evidencePhotos") or {}, ensure_ascii=False),
                     1 if entry.get("sample") else 0,
                     str(entry.get("updated") or ""),
+                    max(1, int(entry.get("version") or 1)),
                 ),
             )
 
@@ -422,17 +461,19 @@ def import_workspace_dict(conn: sqlite3.Connection, db_obj: dict):
     tk_len = len(tickets)
     for idx, tk in enumerate(tickets):
         results = tk.get("results")
+        tk_uid = str(tk.get("uid") or "").strip() or secrets.token_hex(12)
         conn.execute(
             """
             INSERT INTO tickets (
-                id, seq, site_id, title, type, priority, status, resume_status,
+                id, uid, seq, site_id, title, type, priority, status, resume_status,
                 owner, due, description, created, source, checks_json, results_json,
                 photos_json, review, log_json, notes, completed, parent, plan_id,
                 occurrence, followup_needed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(tk["id"]),
+                tk_uid,
                 tk_len - idx,
                 str(tk["siteId"]),
                 str(tk.get("title") or ""),
@@ -621,6 +662,7 @@ def load_full_workspace(conn: sqlite3.Connection) -> dict:
             "notes": ce["notes"],
             "photos": json.loads(ce["photos_json"] or "[]"),
             "evidence": json.loads(ce["evidence_json"] or "[]"),
+            "version": int(ce["version"] or 1),
         }
         ev_photos = json.loads(ce["evidence_photos_json"] or "{}")
         if ev_photos:
@@ -663,6 +705,7 @@ def load_full_workspace(conn: sqlite3.Connection) -> dict:
     for tk in conn.execute("SELECT * FROM tickets ORDER BY seq DESC").fetchall():
         tk_obj: dict = {
             "id": tk["id"],
+            "uid": tk["uid"],
             "siteId": tk["site_id"],
             "title": tk["title"],
             "type": tk["type"],
@@ -921,11 +964,13 @@ def _create_schema(conn: sqlite3.Connection):
             evidence_photos_json TEXT NOT NULL DEFAULT '{}',
             sample INTEGER NOT NULL DEFAULT 0,
             updated TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (site_id, stage)
         );
 
         CREATE TABLE IF NOT EXISTS tickets (
             id TEXT PRIMARY KEY,
+            uid TEXT NOT NULL DEFAULT '',
             seq INTEGER NOT NULL,
             site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
@@ -1038,6 +1083,14 @@ def _create_schema(conn: sqlite3.Connection):
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_issued_site_unique
             ON stock_move_sites(site_id);
+
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            key TEXT PRIMARY KEY,
+            endpoint TEXT NOT NULL,
+            status_code INTEGER NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
         """
     for stmt in schema_sql.split(";"):
         stmt_clean = stmt.strip()
@@ -1127,13 +1180,30 @@ def _migrate_legacy_databases_if_needed(conn: sqlite3.Connection, now_ts: int):
         )
 
 
+def _ensure_schema_upgrades(conn: sqlite3.Connection, now_ts: int):
+    tk_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
+    if "uid" not in tk_cols:
+        conn.execute("ALTER TABLE tickets ADD COLUMN uid TEXT NOT NULL DEFAULT ''")
+    st_cols = {r["name"] for r in conn.execute("PRAGMA table_info(construction_stage_entries)").fetchall()}
+    if "version" not in st_cols:
+        conn.execute("ALTER TABLE construction_stage_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (key, value) VALUES ('workspace_id', ?)",
+        (secrets.token_hex(12),),
+    )
+
+
 def init_db():
     now_ts = int(time.time())
     with closing(connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             _create_schema(conn)
+            _ensure_schema_upgrades(conn, now_ts)
             _migrate_legacy_databases_if_needed(conn, now_ts)
+
+            for r in conn.execute("SELECT id FROM tickets WHERE uid=''").fetchall():
+                conn.execute("UPDATE tickets SET uid=? WHERE id=?", (secrets.token_hex(12), r["id"]))
 
             # Promote any existing misclassified idCopy/householdCopy photo references
             id_doc_pids: set[str] = set()
@@ -1176,6 +1246,19 @@ def init_db():
                 conn.execute(
                     "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
                     (dr["eff_name"], now_ts),
+                )
+            coll_rows = conn.execute(
+                """
+                SELECT DISTINCT TRIM(u1.display_name) AS eff_name
+                FROM users u1
+                JOIN users u2 ON LOWER(u2.username) = LOWER(TRIM(u1.display_name)) AND u1.username != u2.username
+                WHERE TRIM(u1.display_name) != ''
+                """
+            ).fetchall()
+            for cr in coll_rows:
+                conn.execute(
+                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                    (cr["eff_name"], now_ts),
                 )
             conn.execute("COMMIT")
         except Exception:

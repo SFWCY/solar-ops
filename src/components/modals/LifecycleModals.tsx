@@ -356,13 +356,19 @@ export const StageModal: React.FC = () => {
   const [photos, setPhotos] = useState<string[]>([]);
   const [sample, setSample] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const sessionRef = useRef(0);
+  const submittingRef = useRef(false);
+  const baseVersionRef = useRef<number>(0);
 
   useEffect(() => {
     sessionRef.current += 1;
+    submittingRef.current = false;
     setUploadingCount(0);
+    setSaving(false);
     if (!open || !job || !stage) return;
+    baseVersionRef.current = current ? current.version || 1 : 0;
     setDate(current?.date || today);
     setAuthor(canonicalPersonId(current?.author) || currentUser?.username || tech);
     setNotes(current?.notes || "");
@@ -432,12 +438,14 @@ export const StageModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (uploadingCount > 0) return;
+    if (uploadingCount > 0 || saving || submittingRef.current) return;
     setError("");
     if (!notes.trim() || !validDate(date) || date > today) {
       setError(t("请填写说明和实际记录日期。"));
       return;
     }
+    submittingRef.current = true;
+    setSaving(true);
     try {
       const cleanedEvidencePhotos: Record<string, string[]> = {};
       for (const [evKey, imgs] of Object.entries(evidencePhotos)) {
@@ -454,12 +462,16 @@ export const StageModal: React.FC = () => {
           evidencePhotos: cleanedEvidencePhotos,
           sample,
           author,
+          expectedVersion: baseVersionRef.current,
         }
       );
       closeModal();
       showToast(advance ? t("阶段已更新 · {0}", t(stage.label)) : "工序留档已保存");
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      submittingRef.current = false;
+      setSaving(false);
     }
   };
 
@@ -606,7 +618,7 @@ export const StageModal: React.FC = () => {
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
+          <Button type="submit" variant="primary" disabled={uploadingCount > 0 || saving}>
             {t("保存")}
           </Button>
         </div>
@@ -883,9 +895,18 @@ export const StockReceiveModal: React.FC = () => {
   const [operator, setOperator] = useState(currentUser?.username || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
+  const requestIdRef = useRef("");
 
   useEffect(() => {
     if (!open) return;
+    submittingRef.current = false;
+    setSaving(false);
+    requestIdRef.current =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     setSku(modal.skuId || db.skus[0]?.id || "");
     setQty("");
     setDate(today);
@@ -896,12 +917,15 @@ export const StockReceiveModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || submittingRef.current) return;
     setError("");
     const qtyNum = Number(qty);
     if (!Number.isSafeInteger(qtyNum) || qtyNum <= 0 || !validDate(date) || date > today) {
       setError(t("请填写有效的进货日期和数量。"));
       return;
     }
+    submittingRef.current = true;
+    setSaving(true);
     try {
       await apiMutate("api/stock-moves/receive", "POST", {
         sku,
@@ -909,12 +933,16 @@ export const StockReceiveModal: React.FC = () => {
         date,
         operator,
         notes: notes.trim(),
+        requestId: requestIdRef.current,
       });
       closeModal();
       showToast("进货已入库并更新结存");
       navigate("warehouse", { tab: "stock" });
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      submittingRef.current = false;
+      setSaving(false);
     }
   };
 
@@ -964,7 +992,7 @@ export const StockReceiveModal: React.FC = () => {
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button type="submit" variant="primary">
+          <Button type="submit" variant="primary" disabled={saving}>
             {t("确认入库")}
           </Button>
         </div>
@@ -986,6 +1014,9 @@ export const StockIssueModal: React.FC = () => {
   const [operator, setOperator] = useState(currentUser?.username || tech);
   const [notes, setNotes] = useState("");
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
+  const requestIdRef = useRef("");
   const initialBatchRef = useRef<{ siteId: string; kitId: string }[]>([]);
 
   const issuedSites = new Set(
@@ -1001,6 +1032,12 @@ export const StockIssueModal: React.FC = () => {
 
   useEffect(() => {
     if (open) {
+      submittingRef.current = false;
+      setSaving(false);
+      requestIdRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
       setOutDate(today);
       setOperator(currentUser?.username || tech);
       setNotes("");
@@ -1036,6 +1073,7 @@ export const StockIssueModal: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || submittingRef.current) return;
     setError("");
     if (pendingJobs.length === 0) {
       setError(t("当前批次已失效，没有待发料住户。"));
@@ -1045,6 +1083,8 @@ export const StockIssueModal: React.FC = () => {
       setError(t("请填写有效的实际出库日期。"));
       return;
     }
+    submittingRef.current = true;
+    setSaving(true);
     try {
       const res = await apiMutate<{ issuedCount: number }>("api/stock-moves/issue", "POST", {
         installDate: date,
@@ -1052,12 +1092,16 @@ export const StockIssueModal: React.FC = () => {
         team,
         operator,
         notes: notes.trim(),
-        expectedSiteIds: initialBatchRef.current.map((j) => j.siteId),
+        requestId: requestIdRef.current,
+        expectedBatch: initialBatchRef.current.map((j) => ({ siteId: j.siteId, kitId: j.kitId })),
       });
       closeModal();
       showToast(t("已完成 {0} 户安装物料出库", fmt(res.issuedCount || pendingJobs.length)));
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      submittingRef.current = false;
+      setSaving(false);
     }
   };
 
@@ -1121,7 +1165,7 @@ export const StockIssueModal: React.FC = () => {
             <Button variant="secondary" onClick={closeModal}>
               {t("取消")}
             </Button>
-            <Button type="submit" variant="primary">
+            <Button type="submit" variant="primary" disabled={saving}>
               {t("确认出库")}
             </Button>
           </div>
