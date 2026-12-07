@@ -82,52 +82,65 @@ def state_connect():
 
 def init_db():
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    with closing(connect()) as db, db:
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                display_name TEXT NOT NULL DEFAULT '',
-                role TEXT NOT NULL DEFAULT 'field',
-                team TEXT NOT NULL DEFAULT '',
-                active INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS logins (
-                token_hash TEXT PRIMARY KEY,
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                expires INTEGER NOT NULL
-            );
-        """)
-        existing_cols = {
-            row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
-        }
-        migrations = [
-            ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"),
-            ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'field'"),
-            ("team", "ALTER TABLE users ADD COLUMN team TEXT NOT NULL DEFAULT ''"),
-            ("active", "ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
-            ("created_at", "ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"),
-        ]
-        for col_name, stmt in migrations:
-            if col_name not in existing_cols:
-                db.execute(stmt)
-        admin_count = db.execute(
-            "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1"
-        ).fetchone()[0]
-        total_count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        if total_count > 0 and admin_count == 0:
-            now_ts = int(time.time())
-            db.execute(
-                """
-                UPDATE users
-                SET role='admin',
-                    active=1,
-                    display_name=CASE WHEN display_name='' THEN username ELSE display_name END,
-                    created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END
-                """,
-                (now_ts,),
-            )
+    with closing(sqlite3.connect(STATE / "accounts.sqlite3", timeout=10, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'field',
+                    team TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS logins (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                    expires INTEGER NOT NULL
+                )
+            """)
+            existing_cols = {
+                row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
+            }
+            migrations = [
+                ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"),
+                ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'field'"),
+                ("team", "ALTER TABLE users ADD COLUMN team TEXT NOT NULL DEFAULT ''"),
+                ("active", "ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
+                ("created_at", "ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, stmt in migrations:
+                if col_name not in existing_cols:
+                    db.execute(stmt)
+            admin_count = db.execute(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1"
+            ).fetchone()[0]
+            total_count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if total_count > 0 and admin_count == 0:
+                now_ts = int(time.time())
+                db.execute(
+                    """
+                    UPDATE users
+                    SET role='admin',
+                        active=1,
+                        display_name=CASE WHEN display_name='' THEN username ELSE display_name END,
+                        created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END
+                    """,
+                    (now_ts,),
+                )
+            db.execute("COMMIT")
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
     with closing(state_connect()) as sdb:
         sdb.execute("""
