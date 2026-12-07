@@ -139,6 +139,54 @@ const extraDictionary = `
 历史指派人|Historical assignee|ผู้รับผิดชอบเดิม
 历史负责人|Historical owner|ผู้ดูแลเดิม
 当前账号为普通成员权限，仅可查看本人信息并修改登录密码。|Standard member view: inspect your own account and update your password.|สิทธิ์สมาชิกทั่วไป: ดูข้อมูลตนเองและเปลี่ยนรหัสผ่านได้เท่านั้น
+
+# Warehouse Excel
+结束日期|End date|วันที่สิ้นสุด
+业务日期|Business date|วันที่ทำรายการ
+流水类型|Movement type|ประเภทการเคลื่อนไหว
+流水编号|Movement ID|เลขที่รายการ
+登记时间（泰国）|Recorded at (Thailand)|เวลาบันทึก (ไทย)
+出入库单据|Stock transactions|เอกสารรับเข้าและเบิกออก
+物料流水明细|Stock movement lines|รายละเอียดการเคลื่อนไหววัสดุ
+按物料汇总|Totals by material|สรุปตามวัสดุ
+库存变动|Net stock change|การเปลี่ยนแปลงสุทธิ
+期初入账|Posted opening stock|ยอดยกมาที่บันทึก
+库存快照日期|Stock snapshot date|วันที่บันทึกยอดคงเหลือ
+待补数量|Reorder quantity|จำนวนที่ต้องเติม
+最近进货日期|Latest receipt date|วันที่รับเข้าล่าสุด
+最近进货数量|Latest receipt quantity|จำนวนรับเข้าล่าสุด
+备货清单|Picking list|รายการจัดเตรียมวัสดุ
+安装套件|Installation kit|ชุดติดตั้ง
+缺货数量|Shortfall quantity|จำนวนที่ขาด
+当前 {0} 笔流水，导出沿用此筛选。|{0} movements. Export uses these filters.|{0} รายการ การส่งออกจะใช้ตัวกรองนี้
+结束日期须等于或晚于开始日期。|The end date must be on or after the start date.|วันที่สิ้นสุดต้องตรงกับหรือหลังวันที่เริ่ม
+没有符合筛选条件的库存流水。|No stock movements match the filters.|ไม่พบรายการเคลื่อนไหวที่ตรงกับตัวกรอง
+正在导出…|Exporting…|กำลังส่งออก…
+无法下载 Excel 文件。|Could not download the Excel file.|ดาวน์โหลดไฟล์ Excel ไม่สำเร็จ
+导入进货|Import receipts|นำเข้ารายการรับเข้า
+批量导入进货|Batch import receipts|นำเข้ารายการรับเข้าหลายรายการ
+进货导入模板|Stock receipt template|แม่แบบนำเข้ารายการรับเข้า
+填写进货|Receipt entry|กรอกรายการรับเข้า
+物料编码参考|Material code reference|รายการอ้างอิงรหัสวัสดุ
+下载进货模板|Download template|ดาวน์โหลดแม่แบบ
+选择进货 Excel|Choose receipt workbook|เลือกไฟล์ Excel รายการรับเข้า
+仅 .xlsx，最多 500 行，2 MB 以内。|.xlsx only, up to 500 rows and 2 MB.|เฉพาะ .xlsx ไม่เกิน 500 แถวและ 2 MB
+填写已有物料的进货日期和数量。确认后逐行生成入库流水，历史库存流水会保留。|Enter the receipt date and quantity for existing materials. Confirm to record a stock receipt for each row.|กรอกวันที่และจำนวนรับเข้าของวัสดุที่มีอยู่ ยืนยันเพื่อบันทึกการรับเข้าทีละแถว
+正在读取 Excel…|Reading Excel…|กำลังอ่าน Excel…
+正在入库…|Recording receipts…|กำลังบันทึกรายการรับเข้า…
+确认导入|Confirm import|ยืนยันการนำเข้า
+待入库 {0} 条|{0} receipts to record|รอบันทึกรับเข้า {0} รายการ
+已导入 {0} 条进货记录。|Imported {0} stock receipts.|นำเข้ารายการรับเข้าแล้ว {0} รายการ
+该批进货已入库，未重复记账。|This batch has already been recorded.|บันทึกรับเข้าสำหรับชุดนี้แล้ว
+无法读取 Excel 文件。|Could not read the Excel file.|อ่านไฟล์ Excel ไม่สำเร็จ
+请选择 2 MB 以内的 .xlsx 文件。|Choose an .xlsx file no larger than 2 MB.|เลือกไฟล์ .xlsx ขนาดไม่เกิน 2 MB
+请使用进货导入模板。|Use the stock receipt template.|โปรดใช้แม่แบบนำเข้ารายการรับเข้า
+每次可导入 1 至 500 行进货明细。|Import 1 to 500 receipt rows at a time.|นำเข้ารายการรับเข้าได้ครั้งละ 1 ถึง 500 แถว
+请将公式或错误单元格替换为实际值。|Replace formulas or error cells with values.|แทนสูตรหรือเซลล์ที่ผิดพลาดด้วยค่าจริง
+物料编码不存在，请核对编码参考。|Unknown material code. Check the code reference.|ไม่พบรหัสวัสดุ โปรดตรวจสอบรายการอ้างอิง
+进货日期须为有效日期且不能晚于今天。|Enter a valid receipt date on or before today.|กรอกวันที่รับเข้าที่ถูกต้องและไม่เกินวันนี้
+进货数量须为 1 至 1,000,000 的整数。|Received quantity must be a whole number from 1 to 1,000,000.|จำนวนรับเข้าต้องเป็นจำนวนเต็มตั้งแต่ 1 ถึง 1,000,000
+备注不能超过 400 个字符。|Notes must be 400 characters or fewer.|หมายเหตุต้องไม่เกิน 400 อักขระ
 `;
 
 interface PatternEntry {

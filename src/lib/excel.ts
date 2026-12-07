@@ -21,19 +21,27 @@ async function getXlsx() {
   return import("xlsx");
 }
 
-export async function exportWorkbook(
+type WorkbookRows = (string | number | null | undefined)[][];
+
+export async function exportWorkbooks(
   filename: string,
-  sheet: string,
-  values: (string | number | null | undefined)[][]
+  sheets: { name: string; rows: WorkbookRows; filter?: boolean }[]
 ): Promise<void> {
   const XLSX = await getXlsx();
   const book = XLSX.utils.book_new();
-  const page = XLSX.utils.aoa_to_sheet(values);
-  page["!cols"] = values[0].map((header) => ({
-    wch: Math.max(18, String(header || "").length * 2 + 4),
-  }));
-  XLSX.utils.book_append_sheet(book, page, sheet);
+  for (const { name, rows, filter } of sheets) {
+    const page = XLSX.utils.aoa_to_sheet(rows);
+    page["!cols"] = rows[0].map((header) => ({
+      wch: Math.max(18, String(header || "").length * 2 + 4),
+    }));
+    if (filter && page["!ref"]) page["!autofilter"] = { ref: page["!ref"] };
+    XLSX.utils.book_append_sheet(book, page, name);
+  }
   XLSX.writeFile(book, filename + ".xlsx");
+}
+
+export function exportWorkbook(filename: string, sheet: string, values: WorkbookRows) {
+  return exportWorkbooks(filename, [{ name: sheet, rows: values }]);
 }
 
 export function exportSitesWorkbook(sites: Site[]) {

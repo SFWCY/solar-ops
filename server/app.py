@@ -1663,6 +1663,28 @@ def update_sku(sku_id):
     return run_write_tx(_handle)
 
 
+def insert_stock_receipts(conn, receipts, operator):
+    first_id = int(store.next_entity_id(conn, "stock_moves", "MV-").removeprefix("MV-"))
+    first_seq = store.next_seq(conn, "stock_moves")
+    created_at = store.now_iso()
+    move_ids = [f"MV-{first_id + index:02d}" for index in range(len(receipts))]
+    conn.executemany(
+        """
+        INSERT INTO stock_moves (id, seq, date, install_date, created_at, type, operator, team, notes)
+        VALUES (?, ?, ?, '', ?, '入库', ?, '', ?)
+        """,
+        (
+            (move_id, first_seq + index, date, created_at, operator, notes)
+            for index, (move_id, (_, _, date, notes)) in enumerate(zip(move_ids, receipts))
+        ),
+    )
+    conn.executemany(
+        "INSERT INTO stock_move_lines (move_id, sku_id, qty) VALUES (?, ?, ?)",
+        ((move_id, sku_id, qty) for move_id, (sku_id, qty, _, _) in zip(move_ids, receipts)),
+    )
+    return move_ids
+
+
 @app.post(PREFIX + "api/stock-moves/receive")
 def receive_stock():
     def _handle(conn, _user, body):
@@ -1690,20 +1712,53 @@ def receive_stock():
             raise ApiError(400, "invalid_receive", "请填写有效的进货日期和数量。")
         if not conn.execute("SELECT 1 FROM skus WHERE id=?", (sku_id,)).fetchone():
             raise ApiError(404, "invalid_sku", "该型号不可用。")
-        move_id = store.next_entity_id(conn, "stock_moves", "MV-")
-        conn.execute(
-            """
-            INSERT INTO stock_moves (id, seq, date, install_date, created_at, type, operator, team, notes)
-            VALUES (?, ?, ?, '', ?, '入库', ?, '', ?)
-            """,
-            (move_id, store.next_seq(conn, "stock_moves"), date, store.now_iso(), operator, notes),
-        )
-        conn.execute("INSERT INTO stock_move_lines (move_id, sku_id, qty) VALUES (?, ?, ?)", (move_id, sku_id, qty))
+        move_id, = insert_stock_receipts(conn, [(sku_id, qty, date, notes)], operator)
         rev = store.bump_revision(conn)
         resp = {"id": move_id, "revision": rev}
         if req_key:
             store.save_idempotent_response(conn, req_key, "stock_receive", 201, resp, req_hash)
         return resp, 201
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/stock-moves/import-receipts")
+def import_stock_receipts():
+    def _handle(conn, user, body):
+        rows = body.get("rows") if isinstance(body, dict) else None
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
+            raise ApiError(400, "invalid_receipt_rows", "每次可导入 1 至 500 行进货明细。")
+
+        today = store.today_bangkok()
+        sku_ids = {row[0] for row in conn.execute("SELECT id FROM skus")}
+        receipts = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ApiError(400, "invalid_receipt_rows", "请使用进货导入模板。")
+            sku_id = str(row.get("sku") or "").strip().upper()
+            date = str(row.get("date") or "").strip()
+            qty = row.get("qty")
+            notes = row.get("notes", "")
+            if sku_id not in sku_ids:
+                raise ApiError(400, "invalid_sku", "物料编码不存在，请核对编码参考。")
+            if not store.valid_date(date) or date > today:
+                raise ApiError(400, "invalid_receive_date", "进货日期须为有效日期且不能晚于今天。")
+            if type(qty) is not int or not 1 <= qty <= 1_000_000:
+                raise ApiError(400, "invalid_receive_qty", "进货数量须为 1 至 1,000,000 的整数。")
+            if not isinstance(notes, str) or len(notes.strip()) > 400:
+                raise ApiError(400, "invalid_receive_notes", "备注不能超过 400 个字符。")
+            receipts.append((sku_id, qty, date, notes.strip()))
+
+        request_key = f"receipts:{store.hash_payload(sorted(receipts))}"
+        cached = store.get_idempotent_response(conn, request_key, "stock_import")
+        if cached:
+            response, _ = cached
+            return {**response, "duplicate": True}, 200
+
+        ids = insert_stock_receipts(conn, receipts, user["username"])
+        response = {"count": len(ids), "revision": store.bump_revision(conn)}
+        store.save_idempotent_response(conn, request_key, "stock_import", 201, response)
+        return response, 201
 
     return run_write_tx(_handle)
 

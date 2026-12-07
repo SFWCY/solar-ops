@@ -1,9 +1,11 @@
 import React from "react";
-import { PackagePlus, Plus } from "lucide-react";
+import { Download, PackagePlus, Plus, Upload } from "lucide-react";
 import { demoKits, thailand, today, validDate } from "@/data/seed";
 import { useI18n } from "@/i18n";
+import { exportStockHistory, exportStockLedger, exportStockPlan } from "@/lib/warehouse-excel";
 import { useRouter } from "@/router/hash-router";
 import { useOps } from "@/store/ops-store";
+import { StockImportModal } from "@/components/modals/StockImportModal";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader, PageHeader } from "@/components/ui/Card";
@@ -15,11 +17,20 @@ import { PillTabs } from "@/components/ui/Tabs";
 export const WarehousePage: React.FC = () => {
   const { params, navigate, setQuery } = useRouter();
   const { lang, t, fmt } = useI18n();
-  const { db, stockBalance, stockAlerts, availableTeams, resolvePersonName, getSite, setModal } = useOps();
+  const { db, stockBalance, stockAlerts, availableTeams, resolvePersonName, getSite, setModal, showToast } = useOps();
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [exporting, setExporting] = React.useState(false);
 
-  const tab = params.tab || "plan";
+  const tab = params.tab === "stock" || params.tab === "history" ? params.tab : "plan";
   const chosenDate = validDate(params.date || "") ? params.date : today;
   const team = params.team || "";
+  const from = validDate(params.from || "") ? params.from : "";
+  const to = validDate(params.to || "") ? params.to : "";
+  const moveType = params.move || "";
+  const invalidRange = Boolean(from && to && from > to);
+  const visibleMoves = db.stockMoves.filter((move) =>
+    (!moveType || move.type === moveType) && (!from || move.date >= from) && (!to || move.date <= to)
+  );
 
   const issuedSites = new Set(
     db.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
@@ -28,6 +39,8 @@ export const WarehousePage: React.FC = () => {
     (job) => job.installDate === chosenDate && (!team || job.team === team)
   );
   const pendingJobs = dayJobs.filter((job) => !issuedSites.has(job.siteId) && !job.handoff);
+  const jobStatus = (job: (typeof dayJobs)[number]) =>
+    issuedSites.has(job.siteId) ? "已出库" : job.handoff ? "已移交" : "待出库";
 
   const lineSlots = new Map<string, number>();
   for (const job of pendingJobs) {
@@ -50,6 +63,37 @@ export const WarehousePage: React.FC = () => {
       if (!prev || move.date > prev.date) {
         latestReceiptBySku.set(line.sku, { date: move.date, qty: line.qty });
       }
+    }
+  }
+
+  const canExport = tab === "stock" ? db.skus.length > 0
+    : tab === "history" ? visibleMoves.length > 0 && !invalidRange
+    : dayJobs.length > 0;
+
+  async function exportExcel() {
+    setExporting(true);
+    try {
+      if (tab === "stock") {
+        await exportStockLedger(today, db.skus, stockBalance, latestReceiptBySku, t);
+      } else if (tab === "history") {
+        const period = from || to ? `${from || t("不限")}_${to || t("不限")}` : today;
+        await exportStockHistory(period, visibleMoves, db.skus, resolvePersonName, t);
+      } else {
+        await exportStockPlan(
+          chosenDate, team, requiredLines,
+          dayJobs.map((job) => ({
+            id: job.siteId,
+            team: job.team,
+            kit: demoKits.find((kit) => kit.id === job.kitId)?.name || job.kitId,
+            status: jobStatus(job),
+          })),
+          db.skus, stockBalance, t,
+        );
+      }
+    } catch {
+      showToast("无法下载 Excel 文件。");
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -91,6 +135,14 @@ export const WarehousePage: React.FC = () => {
         subtitle={t("按型号记录库存与进货，按当天实际排期汇总各户的安装用料。")}
         actions={
           <>
+            <Button variant="secondary" onClick={exportExcel} disabled={!canExport || exporting}>
+              <Download className="h-4 w-4" />
+              {t(exporting ? "正在导出…" : "导出 Excel")}
+            </Button>
+            <Button variant="secondary" onClick={() => setImportOpen(true)}>
+              <Upload className="h-4 w-4" />
+              {t("导入进货")}
+            </Button>
             {tab === "stock" && (
               <Button variant="secondary" onClick={() => setModal({ type: "sku-form" })}>
                 <Plus className="h-4 w-4" />
@@ -278,7 +330,7 @@ export const WarehousePage: React.FC = () => {
                                 : "amber"
                           }
                         >
-                          {t(issuedSites.has(site.id) ? "已出库" : job.handoff ? "已移交" : "待出库")}
+                          {t(jobStatus(job))}
                         </Badge>
                       </button>
                     );
@@ -384,7 +436,30 @@ export const WarehousePage: React.FC = () => {
 
       {tab === "history" && (
         <Card className="overflow-hidden">
-          <CardHeader title={t("库存流水")} />
+          <CardHeader title={t("库存流水")} subtitle={t("当前 {0} 笔流水，导出沿用此筛选。", fmt(visibleMoves.length))} />
+          <div className="grid grid-cols-1 gap-3 border-b border-slate-100 p-4 sm:grid-cols-3">
+            <FieldLabel label={t("开始日期")}>
+              <Input type="date" value={from} max={to || undefined} onChange={(e) => setQuery({ from: e.target.value })} />
+            </FieldLabel>
+            <FieldLabel label={t("结束日期")}>
+              <Input type="date" value={to} min={from || undefined} onChange={(e) => setQuery({ to: e.target.value })} />
+            </FieldLabel>
+            <FieldLabel label={t("流水类型")}>
+              <Select
+                value={moveType}
+                onValueChange={(v) => setQuery({ move: v })}
+                ariaLabel={t("流水类型")}
+                triggerClassName="w-full"
+                options={[
+                  { value: "", label: t("全部") },
+                  ...["期初", "入库", "出库"].map((type) => ({ value: type, label: t(type) })),
+                ]}
+              />
+            </FieldLabel>
+          </div>
+          {invalidRange ? <EmptyState message={t("结束日期须等于或晚于开始日期。")} className="py-8" />
+            : visibleMoves.length === 0 ? <EmptyState message={t("没有符合筛选条件的库存流水。")} className="py-8" />
+            : (
           <div className="overflow-x-auto">
             <table className="w-full whitespace-nowrap text-left text-[13px]">
               <thead className="border-b border-slate-200 bg-slate-50/80 text-xs font-medium text-slate-500">
@@ -397,7 +472,7 @@ export const WarehousePage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {db.stockMoves.map((move) => (
+                {visibleMoves.map((move) => (
                   <tr key={move.id} className="hover:bg-slate-50">
                     <td className="tabular-nums px-4 py-3">
                       <div className="text-slate-900">{move.date}</div>
@@ -459,7 +534,14 @@ export const WarehousePage: React.FC = () => {
               </tbody>
             </table>
           </div>
+          )}
         </Card>
+      )}
+      {importOpen && (
+        <StockImportModal
+          onClose={() => setImportOpen(false)}
+          onImported={() => setQuery({ tab: "history", from: "", to: "", move: "入库" })}
+        />
       )}
     </div>
   );
