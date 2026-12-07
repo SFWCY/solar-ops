@@ -39,6 +39,16 @@ const extraDictionary = `
 负荷率|Workload|ภาระงาน
 近 7 天完工趋势|7-day completion trend|แนวโน้มงานเสร็จ 7 วัน
 当日完工 {0} 项|{0} completed|เสร็จ {0} รายการ
+电话报修，逆变器屏幕提示故障，需到现场排查。|Phone report: inverter screen shows a fault alert; on-site inspection required.|แจ้งซ่อมทางโทรศัพท์ หน้าจออินเวอร์เตอร์แสดงข้อผิดพลาด ต้องเข้าตรวจหน้างาน
+检查组件、逆变器和接地，完成检查清单。|Inspect modules, inverter and grounding; complete the checklist.|ตรวจแผง อินเวอร์เตอร์ และการต่อลงดิน พร้อมทำรายการตรวจให้ครบ
+客户反馈树荫旁组件积灰较明显。|Customer reported noticeable dust accumulation near shade trees.|ลูกค้าแจ้งว่ามีฝุ่นสะสมที่แผงใกล้ร่มไม้
+已紧固端子，等待负责人验收。|Terminals tightened; awaiting supervisor acceptance.|ขันขั้วต่อแน่นแล้ว รอผู้รับผิดชอบตรวจรับ
+重点检查支架和接地。|Focus on inspecting mounting brackets and grounding.|เน้นตรวจโครงยึดและการต่อลงดิน
+电话反馈傍晚偶尔停机，现场确认告警记录。|Reported occasional evening shutdowns; check alert logs on site.|แจ้งทางโทรศัพท์ว่าเครื่องหยุดช่วงเย็นเป็นบางครั้ง ตรวจบันทึกแจ้งเตือนที่หน้างาน
+雨季后检查地面支架。|Post-rainy-season inspection of ground mounting structures.|ตรวจโครงยึดภาคพื้นดินหลังฤดูฝน
+检查组件外观及配电箱。|Inspect panel appearance and distribution box.|ตรวจสภาพแผงและตู้จ่ายไฟ
+等待替换件到货后继续。|Waiting for replacement parts delivery before resuming.|รออะไหล่มาถึงแล้วดำเนินการต่อ
+上午到场。|Arrive on site in the morning.|เข้าหน้างานช่วงเช้า
 `;
 
 interface PatternEntry {

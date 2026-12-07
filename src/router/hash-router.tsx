@@ -133,6 +133,11 @@ export const RouterProvider: React.FC<{
     return () => window.removeEventListener("hashchange", sync);
   }, [phonePage, accountName]);
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    document.getElementById("main")?.scrollTo(0, 0);
+  }, [state.page, state.params.id]);
+
   const navigate = useCallback(
     (nextPage: PageName, nextParams: Record<string, string | number | undefined> = {}) => {
       const targetHash = buildHashUrl(nextPage, nextParams);

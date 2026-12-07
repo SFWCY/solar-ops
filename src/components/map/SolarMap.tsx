@@ -57,6 +57,7 @@ export const SolarMap: React.FC<SolarMapProps> = ({
     if (!node) return;
 
     let mapInstance: L.Map | null = null;
+    let resizeTimer: number | undefined;
 
     (async () => {
       await import("leaflet.markercluster");
@@ -72,16 +73,16 @@ export const SolarMap: React.FC<SolarMapProps> = ({
       mapRef.current = map;
       map.attributionControl.setPrefix(false);
 
-      const carto = L.tileLayer(
-        "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
-        {
-          subdomains: "abcd",
-          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; CARTO',
-          maxZoom: 19,
-          referrerPolicy: "strict-origin-when-cross-origin",
-        }
-      );
-      carto.addTo(map);
+      const basemap = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+        maxZoom: 18,
+        className: "solar-basemap-tiles",
+        referrerPolicy: "strict-origin-when-cross-origin",
+      });
+      basemap.addTo(map);
+      resizeTimer = window.setTimeout(() => {
+        if (active) map.invalidateSize();
+      }, 150);
 
       const focusItem = focusId ? items.find((item) => item.site.id === focusId) : undefined;
       if (focusItem && coordinates(focusItem.site)) {
@@ -224,6 +225,7 @@ export const SolarMap: React.FC<SolarMapProps> = ({
 
     return () => {
       active = false;
+      window.clearTimeout(resizeTimer);
       if (mapInstance) {
         try {
           mapInstance.stop();

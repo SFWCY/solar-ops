@@ -37,6 +37,9 @@
   background: #edf1f5;
   z-index: 0;
 }
+.solar-basemap-tiles {
+  filter: grayscale(42%) saturate(75%) brightness(103%) contrast(95%);
+}
 
 .leaflet-control-attribution {
   font-size: 11px !important;
