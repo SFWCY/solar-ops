@@ -27,7 +27,7 @@ const roleTones: Record<PlatformUser["role"], BadgeTone> = {
 
 export const UsersPage: React.FC = () => {
   const { lang, t, fmt } = useI18n();
-  const { currentUser, availableTeams, reloadStaff, setModal, showToast } = useOps();
+  const { currentUser, availableTeams, reloadStaff, refreshFromServer, setModal, showToast } = useOps();
 
   const isAdmin = currentUser?.role === "admin";
   const [users, setUsers] = useState<PlatformUser[]>([]);
@@ -175,8 +175,12 @@ export const UsersPage: React.FC = () => {
         return;
       }
       setEditing(null);
-      showToast("账号信息已更新");
-      await Promise.all([loadUsers(), reloadStaff()]);
+      if (data.ambiguousLegacyName) {
+        showToast("账号已更新；存在同名账号，历史按姓名记录的派工已保留待人工核对。");
+      } else {
+        showToast("账号信息已更新");
+      }
+      await Promise.all([loadUsers(), reloadStaff(), refreshFromServer(true)]);
     } finally {
       setSubmitting(false);
     }

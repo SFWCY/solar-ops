@@ -95,13 +95,14 @@ export const DemoInfoModal: React.FC = () => {
     modal,
     closeModal,
     currentUser,
+    conflictBackups,
     hasConflictBackup,
     downloadConflictBackup,
     clearConflictBackup,
     resetWorkspace,
     showToast,
   } = useOps();
-  const { t } = useI18n();
+  const { lang, t, fmt } = useI18n();
   const [confirmBlank, setConfirmBlank] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const isAdmin = currentUser?.role === "admin";
@@ -118,6 +119,12 @@ export const DemoInfoModal: React.FC = () => {
       setResetBusy(false);
     }
   };
+
+  const formatBackupTime = (ms: number) =>
+    new Intl.DateTimeFormat(lang, {
+      dateStyle: "short",
+      timeStyle: "medium",
+    }).format(new Date(ms));
 
   return (
     <Dialog
@@ -137,18 +144,58 @@ export const DemoInfoModal: React.FC = () => {
         </Callout>
 
         {hasConflictBackup && (
-          <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[13px]">
-            <div className="font-semibold text-amber-900">{t("检测到本机冲突备份")}</div>
+          <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[13px]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold text-amber-900">
+                {t("检测到本机冲突备份")} ({fmt(conflictBackups.length)})
+              </div>
+              {conflictBackups.length > 1 && (
+                <div className="flex items-center gap-1">
+                  <Button variant="secondary" size="sm" onClick={() => downloadConflictBackup()}>
+                    {t("导出全部")}
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => clearConflictBackup()}>
+                    {t("全部清除")}
+                  </Button>
+                </div>
+              )}
+            </div>
             <p className="text-xs text-amber-800">
-              {t("由于多端并发修改或管理员重置工作区，系统已自动保留本机未上传的快照。可先下载核对后再清理。")}
+              {t("由于多端并发修改或管理员重置工作区，系统已按冲突事件逐条保留本机未上传的快照。可先下载核对后再逐条清理。")}
             </p>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <Button variant="secondary" size="sm" onClick={downloadConflictBackup}>
-                {t("下载冲突备份 JSON")}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={clearConflictBackup}>
-                {t("清除备份")}
-              </Button>
+            <div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+              {conflictBackups.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="tabular-nums font-medium text-slate-900">
+                      {formatBackupTime(entry.savedAt)}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-slate-500">
+                      {entry.reason} · {t("{0} 个站点", fmt(entry.conflictedDb.sites?.length || 0))} /{" "}
+                      {t("{0} 张工单", fmt(entry.conflictedDb.tickets?.length || 0))}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => downloadConflictBackup(entry.id)}
+                    >
+                      {t("下载")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => clearConflictBackup(entry.id)}
+                    >
+                      {t("删除")}
+                    </Button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}

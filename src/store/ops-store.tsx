@@ -41,7 +41,74 @@ import type {
   WorkDraft,
 } from "@/types/ops";
 
-export type SyncStatus = "synced" | "syncing" | "offline" | "conflict";
+export type SyncStatus = "synced" | "syncing" | "offline" | "conflict" | "error";
+
+export interface ConflictBackupEntry {
+  id: string;
+  savedAt: number;
+  reason: string;
+  conflictedDb: OpsDatabase;
+}
+
+function getTabId(): string {
+  const key = "rixun-tab-id";
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing) return existing;
+    const created = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(key, created);
+    return created;
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function readConflictBackupsFromStorage(backupKey: string): ConflictBackupEntry[] {
+  if (!backupKey) return [];
+  try {
+    const raw = localStorage.getItem(backupKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (item): item is ConflictBackupEntry =>
+          Boolean(item && typeof item === "object" && "conflictedDb" in item && "id" in item)
+      );
+    }
+    if (parsed && typeof parsed === "object" && "conflictedDb" in parsed) {
+      const legacy = parsed as { savedAt?: number; reason?: string; conflictedDb: OpsDatabase };
+      return [
+        {
+          id: `legacy-${legacy.savedAt || Date.now()}`,
+          savedAt: legacy.savedAt || Date.now(),
+          reason: legacy.reason || "conflict",
+          conflictedDb: legacy.conflictedDb,
+        },
+      ];
+    }
+  } catch {
+    // ignore malformed backup storage
+  }
+  return [];
+}
+
+function writeConflictBackupsToStorage(backupKey: string, entries: ConflictBackupEntry[]) {
+  if (!backupKey) return;
+  if (entries.length === 0) {
+    localStorage.removeItem(backupKey);
+    return;
+  }
+  let candidate = entries;
+  while (candidate.length > 0) {
+    try {
+      localStorage.setItem(backupKey, JSON.stringify(candidate));
+      return;
+    } catch {
+      if (candidate.length === 1) throw new Error("Conflict backup storage quota exceeded");
+      candidate = candidate.slice(1);
+    }
+  }
+}
 
 export type ModalState =
   | { type: "none" }
@@ -270,7 +337,25 @@ async function uploadDataUrlPhoto(dataUrl: string, scope: "field" | "id_doc"): P
   return payload.url;
 }
 
-function replaceDataUrlInDb(target: OpsDatabase, oldUrl: string, newUrl: string) {
+function replaceDataUrlInDb(
+  target: OpsDatabase,
+  oldUrl: string,
+  newUrl: string,
+  scope: "field" | "id_doc"
+) {
+  if (scope === "id_doc") {
+    for (const job of target.construction) {
+      if (job.survey?.docPhotos) {
+        for (const key of ["idCopy", "householdCopy"]) {
+          if (job.survey.docPhotos[key] === oldUrl) {
+            job.survey.docPhotos[key] = newUrl;
+          }
+        }
+      }
+    }
+    return;
+  }
+
   for (const tk of target.tickets) {
     if (Array.isArray(tk.photos)) {
       tk.photos = tk.photos.map((p) => (p === oldUrl ? newUrl : p));
@@ -279,7 +364,7 @@ function replaceDataUrlInDb(target: OpsDatabase, oldUrl: string, newUrl: string)
   for (const job of target.construction) {
     if (job.survey?.docPhotos) {
       for (const key of Object.keys(job.survey.docPhotos)) {
-        if (job.survey.docPhotos[key] === oldUrl) {
+        if (key !== "idCopy" && key !== "householdCopy" && job.survey.docPhotos[key] === oldUrl) {
           job.survey.docPhotos[key] = newUrl;
         }
       }
@@ -303,13 +388,15 @@ function replaceDataUrlInDb(target: OpsDatabase, oldUrl: string, newUrl: string)
 
 async function materializeInlinePhotos(
   snapshot: OpsDatabase,
-  onUploaded: (oldUrl: string, newUrl: string) => void
+  onUploaded: (oldUrl: string, newUrl: string, scope: "field" | "id_doc") => void
 ): Promise<boolean> {
   const pending: { url: string; scope: "field" | "id_doc" }[] = [];
   const seen = new Set<string>();
   const collect = (val: unknown, scope: "field" | "id_doc") => {
-    if (typeof val === "string" && val.trim().toLowerCase().startsWith("data:image/") && !seen.has(val)) {
-      seen.add(val);
+    if (typeof val !== "string" || !val.trim().toLowerCase().startsWith("data:image/")) return;
+    const dedupKey = `${scope}::${val}`;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
       pending.push({ url: val, scope });
     }
   };
@@ -337,8 +424,8 @@ async function materializeInlinePhotos(
   if (pending.length === 0) return false;
   for (const item of pending) {
     const uploadedUrl = await uploadDataUrlPhoto(item.url, item.scope);
-    replaceDataUrlInDb(snapshot, item.url, uploadedUrl);
-    onUploaded(item.url, uploadedUrl);
+    replaceDataUrlInDb(snapshot, item.url, uploadedUrl, item.scope);
+    onUploaded(item.url, uploadedUrl, item.scope);
   }
   return true;
 }
@@ -426,9 +513,10 @@ interface OpsContextValue {
   reloadStaff: () => Promise<void>;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
+  conflictBackups: ConflictBackupEntry[];
   hasConflictBackup: boolean;
-  downloadConflictBackup: () => void;
-  clearConflictBackup: () => void;
+  downloadConflictBackup: (id?: string) => void;
+  clearConflictBackup: (id?: string) => void;
   refreshFromServer: (silent?: boolean) => Promise<void>;
   resetWorkspace: (mode?: "blank" | "uninitialized") => Promise<void>;
   tech: string;
@@ -466,10 +554,27 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 }) => {
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
+  const tabId = useMemo(() => getTabId(), []);
   const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
-  const pendingKey = useMemo(
+  const pendingPrefix = useMemo(
+    () => (accountName ? `rixun-pending-sync:${accountName}:tab:` : ""),
+    [accountName]
+  );
+  const legacyPendingKey = useMemo(
     () => (accountName ? `rixun-pending-sync:${accountName}` : ""),
     [accountName]
+  );
+  const pendingKey = useMemo(
+    () => (accountName ? `${pendingPrefix}${tabId}` : ""),
+    [accountName, pendingPrefix, tabId]
+  );
+  const heartbeatPrefix = useMemo(
+    () => (accountName ? `rixun-tab-alive:${accountName}:` : ""),
+    [accountName]
+  );
+  const heartbeatKey = useMemo(
+    () => (accountName ? `${heartbeatPrefix}${tabId}` : ""),
+    [accountName, heartbeatPrefix, tabId]
   );
   const backupKey = useMemo(
     () => (accountName ? `rixun-conflict-backup:${accountName}` : ""),
@@ -531,14 +636,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
-  const [hasConflictBackup, setHasConflictBackup] = useState<boolean>(() => {
-    if (!backupKey) return false;
-    try {
-      return Boolean(localStorage.getItem(backupKey));
-    } catch {
-      return false;
-    }
-  });
+  const [conflictBackups, setConflictBackups] = useState<ConflictBackupEntry[]>(() =>
+    readConflictBackupsFromStorage(backupKey)
+  );
+  const hasConflictBackup = conflictBackups.length > 0;
   const [modal, setModal] = useState<ModalState>({ type: "none" });
   const [toastMessage, setToastMessage] = useState<ToastMessage | null>(null);
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
@@ -628,6 +729,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           localStorage.setItem(
             pendingKey,
             JSON.stringify({
+              tabId,
+              savedAt: Date.now(),
               baseVersion,
               baseGeneration: baseGeneration ?? serverGenerationRef.current,
               pendingId: expectedPendingId,
@@ -640,22 +743,23 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         // ignore storage quota failure when synced
       }
     },
-    [pendingKey]
+    [pendingKey, tabId]
   );
 
   const saveConflictBackupSnapshot = useCallback(
     (reason: string, latestDb: OpsDatabase) => {
       if (!backupKey) return;
       try {
-        localStorage.setItem(
-          backupKey,
-          JSON.stringify({
-            savedAt: Date.now(),
-            reason,
-            conflictedDb: latestDb,
-          })
-        );
-        setHasConflictBackup(true);
+        const current = readConflictBackupsFromStorage(backupKey);
+        const entry: ConflictBackupEntry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          savedAt: Date.now(),
+          reason,
+          conflictedDb: latestDb,
+        };
+        const next = [...current, entry];
+        writeConflictBackupsToStorage(backupKey, next);
+        setConflictBackups(readConflictBackupsFromStorage(backupKey));
       } catch {
         // ignore backup quota failure
       }
@@ -663,40 +767,185 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [backupKey]
   );
 
-  const downloadConflictBackup = useCallback(() => {
-    if (!backupKey) return;
-    try {
-      const raw = localStorage.getItem(backupKey);
-      if (!raw) {
-        showToast("当前没有待导出的冲突备份。");
-        setHasConflictBackup(false);
+  const downloadConflictBackup = useCallback(
+    (targetId?: string) => {
+      if (!backupKey) return;
+      try {
+        const list = readConflictBackupsFromStorage(backupKey);
+        const payload = targetId ? list.find((item) => item.id === targetId) : list;
+        if (!payload || (Array.isArray(payload) && payload.length === 0)) {
+          showToast("当前没有待导出的冲突备份。");
+          setConflictBackups(list);
+          return;
+        }
+        const blob = new Blob([JSON.stringify(payload, null, 2)], {
+          type: "application/json;charset=utf-8",
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `solar-ops-conflict-backup-${Date.now()}.json`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        showToast("已导出本地冲突备份 JSON，可用于核对或补录。");
+      } catch {
+        showToast("导出冲突备份失败，请检查浏览器权限。");
+      }
+    },
+    [backupKey, showToast]
+  );
+
+  const clearConflictBackup = useCallback(
+    (targetId?: string) => {
+      if (!backupKey) return;
+      try {
+        if (!targetId) {
+          localStorage.removeItem(backupKey);
+          setConflictBackups([]);
+        } else {
+          const next = readConflictBackupsFromStorage(backupKey).filter(
+            (item) => item.id !== targetId
+          );
+          writeConflictBackupsToStorage(backupKey, next);
+          setConflictBackups(next);
+        }
+      } catch {
+        // ignore
+      }
+      showToast(targetId ? "已删除该条冲突备份。" : "已清理全部本地冲突备份。");
+    },
+    [backupKey, showToast]
+  );
+
+  const recoverOrphanedPendingTabs = useCallback(async () => {
+    if (!accountName || !pendingPrefix || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    const runRecovery = async () => {
+      const candidates: {
+        storageKeyName: string;
+        savedAt: number;
+        baseVersion: number;
+        baseGeneration: number;
+        initialize: boolean;
+        db: OpsDatabase;
+      }[] = [];
+      const nowMs = Date.now();
+      try {
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const keyName = localStorage.key(i);
+          if (!keyName) continue;
+          const isLegacy = Boolean(legacyPendingKey && keyName === legacyPendingKey);
+          const isTabKey = keyName.startsWith(pendingPrefix) && keyName !== pendingKey;
+          if (!isLegacy && !isTabKey) continue;
+          const raw = localStorage.getItem(keyName);
+          if (!raw) continue;
+          try {
+            const parsed = JSON.parse(raw) as {
+              tabId?: string;
+              savedAt?: number;
+              baseVersion?: number;
+              baseGeneration?: number;
+              initialize?: boolean;
+              db?: OpsDatabase;
+            };
+            if (typeof parsed.baseVersion !== "number" || !parsed.db) {
+              localStorage.removeItem(keyName);
+              continue;
+            }
+            if (isTabKey) {
+              const ownerTabId = parsed.tabId || keyName.slice(pendingPrefix.length);
+              const hbRaw = localStorage.getItem(`${heartbeatPrefix}${ownerTabId}`);
+              const hbTs = hbRaw ? Number(hbRaw) : 0;
+              if (hbTs && nowMs - hbTs <= 7000) {
+                continue;
+              }
+            }
+            candidates.push({
+              storageKeyName: keyName,
+              savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
+              baseVersion: parsed.baseVersion,
+              baseGeneration: typeof parsed.baseGeneration === "number" ? parsed.baseGeneration : 1,
+              initialize: Boolean(parsed.initialize),
+              db: migrateLifecycle(parsed.db),
+            });
+          } catch {
+            localStorage.removeItem(keyName);
+          }
+        }
+      } catch {
         return;
       }
-      const blob = new Blob([raw], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `solar-ops-conflict-backup-${Date.now()}.json`;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      showToast("已导出本地冲突备份 JSON，可用于核对或补录。");
-    } catch {
-      showToast("导出冲突备份失败，请检查浏览器权限。");
-    }
-  }, [backupKey, showToast]);
 
-  const clearConflictBackup = useCallback(() => {
-    if (!backupKey) return;
-    try {
-      localStorage.removeItem(backupKey);
-    } catch {
-      // ignore
+      candidates.sort((a, b) => a.savedAt - b.savedAt);
+      for (const item of candidates) {
+        const snapshot = structuredClone(item.db);
+        try {
+          await materializeInlinePhotos(snapshot, (oldUrl, newUrl, scope) => {
+            replaceDataUrlInDb(item.db, oldUrl, newUrl, scope);
+          });
+        } catch {
+          return;
+        }
+        try {
+          const res = await apiFetch("api/state", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              baseVersion: item.baseVersion,
+              baseGeneration: item.baseGeneration,
+              initialize: item.initialize,
+              db: snapshot,
+            }),
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as {
+              version: number;
+              generation?: number;
+              updatedAt: number;
+            };
+            localStorage.removeItem(item.storageKeyName);
+            applyRemoteDb(
+              snapshot,
+              payload.version,
+              typeof payload.generation === "number" ? payload.generation : serverGenerationRef.current,
+              payload.updatedAt
+            );
+            serverUninitializedRef.current = false;
+            continue;
+          }
+          if (res.status === 409 || res.status === 400 || res.status === 422 || res.status === 413) {
+            const errBody = await res.json().catch(() => ({} as { error?: string }));
+            saveConflictBackupSnapshot(errBody.error || `orphan_http_${res.status}`, snapshot);
+            localStorage.removeItem(item.storageKeyName);
+            showToast("检测到已关闭标签页的未同步离线修改，已保存至冲突备份。");
+            continue;
+          }
+          return;
+        } catch {
+          return;
+        }
+      }
+    };
+
+    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (locks?.request) {
+      await locks.request(`solar-ops-recover:${accountName}`, async () => {
+        await runRecovery();
+      });
+    } else {
+      await runRecovery();
     }
-    setHasConflictBackup(false);
-    showToast("已清理本地冲突备份。");
-  }, [backupKey, showToast]);
+  }, [
+    accountName,
+    applyRemoteDb,
+    heartbeatPrefix,
+    legacyPendingKey,
+    pendingKey,
+    pendingPrefix,
+    saveConflictBackupSnapshot,
+    showToast,
+  ]);
 
   const flushPendingSync = useCallback(async () => {
     if (!accountName || inFlightRef.current || pendingBaseVersionRef.current === null) return;
@@ -720,9 +969,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         const snapshot = structuredClone(dbRef.current);
 
         try {
-          const uploadedAny = await materializeInlinePhotos(snapshot, (oldUrl, newUrl) => {
+          const uploadedAny = await materializeInlinePhotos(snapshot, (oldUrl, newUrl, scope) => {
             const latest = structuredClone(dbRef.current);
-            replaceDataUrlInDb(latest, oldUrl, newUrl);
+            replaceDataUrlInDb(latest, oldUrl, newUrl, scope);
             dbRef.current = latest;
             setDb(latest);
             try {
@@ -783,6 +1032,16 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           continue;
         }
 
+        if (res.status === 400 || res.status === 413 || res.status === 422) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            message?: string;
+          };
+          setSyncStatus("error");
+          showToast(errBody.message || "提交校验未通过，未丢弃当前修改，请核对后重试。");
+          return;
+        }
+
         if (res.status === 409) {
           const conflict = (await res.json()) as {
             error?: string;
@@ -804,17 +1063,20 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           if (conflict.db) {
             serverUninitializedRef.current = false;
             applyRemoteDb(conflict.db, conflict.version, nextGen, conflict.updatedAt);
-          } else {
-            serverUninitializedRef.current = conflict.initialized === false;
+          } else if (conflict.error === "workspace_reset" || conflict.initialized === false) {
+            serverUninitializedRef.current = true;
             applyRemoteDb(emptyDatabase(), conflict.version, nextGen, conflict.updatedAt);
+          } else {
+            serverGenerationRef.current = nextGen;
+            if (typeof conflict.version === "number") {
+              serverVersionRef.current = conflict.version;
+            }
           }
           setSyncStatus("conflict");
           showToast(
             conflict.error === "workspace_reset"
               ? "工作区已被重置，未同步更改已保存至本地冲突备份。"
-              : conflict.error === "missing_photo_ref"
-                ? "部分照片尚未上传完成，已保留冲突备份并刷新最新数据。"
-                : "其他设备已更新数据，已保留本地冲突备份并同步最新版本。"
+              : "其他设备已更新数据，已保留本地冲突备份并同步最新版本。"
           );
           return;
         }
@@ -841,7 +1103,17 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       const res = await apiFetch("api/staff");
       if (res.ok) {
         const data = (await res.json()) as { staff?: StaffMember[] };
-        if (Array.isArray(data.staff)) setStaffList(data.staff);
+        if (Array.isArray(data.staff)) {
+          setStaffList(data.staff);
+          const mine = data.staff.find((s) => s.username === accountName);
+          if (mine) {
+            setCurrentUser((prev) =>
+              prev
+                ? { ...prev, displayName: mine.displayName, role: mine.role, team: mine.team }
+                : prev
+            );
+          }
+        }
       }
     } catch {
       // ignore network error
@@ -856,8 +1128,6 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         if (pendingBaseVersionRef.current !== null) return;
       }
       const reqSeq = dirtySeqRef.current;
-      const reqVer = serverVersionRef.current;
-      const reqGen = serverGenerationRef.current;
       try {
         if (silent && hydratedRef.current) {
           const verRes = await apiFetch("api/state/version");
@@ -885,7 +1155,12 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
           return;
         }
         const dataGen = typeof data.generation === "number" ? data.generation : 1;
-        if (dataGen === reqGen && data.version < serverVersionRef.current && reqVer <= serverVersionRef.current) {
+        if (
+          dataGen < serverGenerationRef.current ||
+          (dataGen === serverGenerationRef.current &&
+            hydratedRef.current &&
+            data.version < serverVersionRef.current)
+        ) {
           return;
         }
         if (!data.initialized) {
@@ -1133,11 +1408,38 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [accountName, lang]
   );
 
-  // Sync cross-tab localStorage changes
+  // Tab heartbeat + cross-tab localStorage changes
+  useEffect(() => {
+    if (!heartbeatKey) return;
+    const beat = () => {
+      try {
+        localStorage.setItem(heartbeatKey, String(Date.now()));
+      } catch {
+        // ignore quota errors on heartbeat
+      }
+    };
+    const clearBeat = () => {
+      try {
+        localStorage.removeItem(heartbeatKey);
+      } catch {
+        // ignore
+      }
+    };
+    beat();
+    const hbTimer = window.setInterval(beat, 3000);
+    window.addEventListener("pagehide", clearBeat);
+    window.addEventListener("beforeunload", clearBeat);
+    return () => {
+      window.clearInterval(hbTimer);
+      window.removeEventListener("pagehide", clearBeat);
+      window.removeEventListener("beforeunload", clearBeat);
+    };
+  }, [heartbeatKey]);
+
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === backupKey) {
-        setHasConflictBackup(Boolean(event.newValue));
+        setConflictBackups(readConflictBackupsFromStorage(backupKey));
         return;
       }
       if (event.key !== storageKey || !event.newValue || pendingBaseVersionRef.current !== null) return;
@@ -1181,6 +1483,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     const onOnline = () => {
       setOnline(true);
       void (async () => {
+        await recoverOrphanedPendingTabs();
         await flushPendingSync();
         resumeOffline();
         await refreshFromServer(true);
@@ -1197,7 +1500,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [flushPendingSync, refreshFromServer, reloadStaff, resumeOffline]);
+  }, [flushPendingSync, recoverOrphanedPendingTabs, refreshFromServer, reloadStaff, resumeOffline]);
 
   // Initial server hydration + plan initialization + periodic background sync across devices
   const initOnceRef = useRef(false);
@@ -1234,6 +1537,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         // ignore
       }
       if (!cancelled) await reloadStaff();
+      if (!cancelled) await recoverOrphanedPendingTabs();
       if (!cancelled) {
         await refreshFromServer(true);
       }
@@ -1267,7 +1571,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [accountName, generatePlans, refreshFromServer, reloadStaff, resumeOffline]);
+  }, [accountName, generatePlans, recoverOrphanedPendingTabs, refreshFromServer, reloadStaff, resumeOffline]);
 
   // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
@@ -1423,6 +1727,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       reloadStaff,
       syncStatus,
       lastSyncedAt,
+      conflictBackups,
       hasConflictBackup,
       downloadConflictBackup,
       clearConflictBackup,
@@ -1467,6 +1772,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       reloadStaff,
       syncStatus,
       lastSyncedAt,
+      conflictBackups,
       hasConflictBackup,
       downloadConflictBackup,
       clearConflictBackup,

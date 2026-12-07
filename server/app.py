@@ -447,8 +447,37 @@ def _has_inline_id_doc(db_obj):
     return False
 
 
-def _find_missing_photo_refs(sdb, payload_text):
-    referenced = sorted(set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", payload_text or "")))
+def _extract_photo_ids(text):
+    return set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", text or ""))
+
+
+def _extract_id_doc_photo_ids(db_obj):
+    pids = set()
+    construction = db_obj.get("construction")
+    if not isinstance(construction, list):
+        return pids
+    for job in construction:
+        if not isinstance(job, dict):
+            continue
+        survey = job.get("survey")
+        if not isinstance(survey, dict):
+            continue
+        doc_photos = survey.get("docPhotos")
+        if not isinstance(doc_photos, dict):
+            continue
+        for key in ("idCopy", "householdCopy"):
+            val = doc_photos.get(key)
+            if isinstance(val, str):
+                pids.update(_extract_photo_ids(val))
+            elif isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, str):
+                        pids.update(_extract_photo_ids(entry))
+    return pids
+
+
+def _find_missing_photo_refs(sdb, photo_ids):
+    referenced = sorted(set(photo_ids or []))
     if not referenced:
         return []
     present = set()
@@ -461,6 +490,85 @@ def _find_missing_photo_refs(sdb, payload_text):
         ).fetchall()
         present.update(r["photo_id"] for r in rows)
     return [pid for pid in referenced if pid not in present]
+
+
+def _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs):
+    targets = sorted(set(id_doc_pids or []))
+    if not targets:
+        return []
+    scopes = {}
+    for start in range(0, len(targets), 400):
+        chunk = targets[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = sdb.execute(
+            f"SELECT photo_id, scope FROM photos WHERE photo_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            scopes[r["photo_id"]] = r["scope"]
+    invalid = []
+    for pid in targets:
+        if pid in scopes:
+            if scopes[pid] != "id_doc":
+                invalid.append(pid)
+        elif pid not in existing_refs:
+            invalid.append(pid)
+    return invalid
+
+
+def _migrate_legacy_owner_name_in_workspace(old_name, username, actor):
+    if not old_name or not username or old_name == username:
+        return 0
+    now_ts = int(time.time())
+    with closing(state_connect()) as sdb:
+        sdb.execute("BEGIN IMMEDIATE")
+        try:
+            row = sdb.execute("SELECT version, payload FROM workspace_state WHERE id=1").fetchone()
+            if not row or not row["payload"]:
+                sdb.execute("COMMIT")
+                return 0
+            db_obj = json.loads(row["payload"])
+            changes = 0
+            for list_key, field in (
+                ("tickets", "owner"),
+                ("sites", "owner"),
+                ("plans", "owner"),
+                ("parts", "actor"),
+                ("stockMoves", "operator"),
+            ):
+                items = db_obj.get(list_key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and item.get(field) == old_name:
+                            item[field] = username
+                            changes += 1
+            jobs = db_obj.get("construction")
+            if isinstance(jobs, list):
+                for job in jobs:
+                    if not isinstance(job, dict):
+                        continue
+                    handoff = job.get("handoff")
+                    if isinstance(handoff, dict) and handoff.get("owner") == old_name:
+                        handoff["owner"] = username
+                        changes += 1
+                    entries = job.get("entries")
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            if isinstance(entry, dict) and entry.get("author") == old_name:
+                                entry["author"] = username
+                                changes += 1
+            if changes > 0:
+                new_payload = json.dumps(db_obj, ensure_ascii=False, separators=(",", ":"))
+                sdb.execute(
+                    "UPDATE workspace_state SET version=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
+                    (row["version"] + 1, new_payload, now_ts, actor),
+                )
+            sdb.execute("COMMIT")
+            return changes
+        except Exception:
+            if sdb.in_transaction:
+                sdb.execute("ROLLBACK")
+            raise
 
 
 def cleanup_orphan_photos(sdb, grace_seconds=86400):
@@ -593,23 +701,12 @@ def put_state():
         )
 
     payload_text = json.dumps(db_obj, ensure_ascii=False, separators=(",", ":"))
+    incoming_refs = _extract_photo_ids(payload_text)
+    id_doc_pids = _extract_id_doc_photo_ids(db_obj)
     now_ts = int(time.time())
     sdb = state_db_conn()
     sdb.execute("BEGIN IMMEDIATE")
     try:
-        missing_photos = _find_missing_photo_refs(sdb, payload_text)
-        if missing_photos:
-            sdb.execute("ROLLBACK")
-            return (
-                jsonify(
-                    {
-                        "error": "missing_photo_ref",
-                        "missing": missing_photos,
-                        "message": "部分引用照片尚未完成上传或已被清理，请重新上传后再保存。",
-                    }
-                ),
-                409,
-            )
         row = sdb.execute(
             "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
         ).fetchone()
@@ -617,6 +714,33 @@ def put_state():
             if base_version != 0 or (base_generation is not None and base_generation != 1):
                 sdb.execute("ROLLBACK")
                 return jsonify({"error": "uninitialized", "version": 0, "generation": 1}), 409
+            existing_refs = set()
+            missing_photos = _find_missing_photo_refs(sdb, incoming_refs)
+            if missing_photos:
+                sdb.execute("ROLLBACK")
+                return (
+                    jsonify(
+                        {
+                            "error": "missing_photo_ref",
+                            "missing": missing_photos,
+                            "message": "部分新增引用的照片尚未完成上传或已被清理，请重新上传后再保存。",
+                        }
+                    ),
+                    422,
+                )
+            invalid_id_docs = _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs)
+            if invalid_id_docs:
+                sdb.execute("ROLLBACK")
+                return (
+                    jsonify(
+                        {
+                            "error": "invalid_id_doc_scope",
+                            "invalid": invalid_id_docs,
+                            "message": "身份证/户口本证件字段只能引用受控证件附件（id_doc）。",
+                        }
+                    ),
+                    400,
+                )
             new_version = 1
             generation = 1
             sdb.execute(
@@ -673,6 +797,33 @@ def put_state():
                 409,
             )
         else:
+            existing_refs = _extract_photo_ids(row["payload"])
+            missing_photos = _find_missing_photo_refs(sdb, incoming_refs - existing_refs)
+            if missing_photos:
+                sdb.execute("ROLLBACK")
+                return (
+                    jsonify(
+                        {
+                            "error": "missing_photo_ref",
+                            "missing": missing_photos,
+                            "message": "部分新增引用的照片尚未完成上传或已被清理，请重新上传后再保存。",
+                        }
+                    ),
+                    422,
+                )
+            invalid_id_docs = _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs)
+            if invalid_id_docs:
+                sdb.execute("ROLLBACK")
+                return (
+                    jsonify(
+                        {
+                            "error": "invalid_id_doc_scope",
+                            "invalid": invalid_id_docs,
+                            "message": "身份证/户口本证件字段只能引用受控证件附件（id_doc）。",
+                        }
+                    ),
+                    400,
+                )
             new_version = base_version + 1
             generation = row["generation"]
             sdb.execute(
@@ -991,6 +1142,10 @@ def update_user(username):
     target_name = username.strip().lower()
     body = request.get_json(silent=True) or {}
 
+    should_migrate = False
+    ambiguous_legacy = False
+    old_display = ""
+    updated_dict = None
     with closing(accounts_write_connect()) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -1037,6 +1192,17 @@ def update_user(username):
                     db.execute("ROLLBACK")
                     return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
 
+            old_display = (existing["display_name"] or "").strip() or target_name
+            if old_display != display_name and old_display != target_name:
+                matches_count = db.execute(
+                    "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+                    (old_display,),
+                ).fetchone()[0]
+                if matches_count == 1:
+                    should_migrate = True
+                elif matches_count > 1:
+                    ambiguous_legacy = True
+
             db.execute(
                 "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
                 (display_name, role, team, 1 if active else 0, target_name),
@@ -1054,12 +1220,23 @@ def update_user(username):
                 "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
                 (target_name,),
             ).fetchone()
+            updated_dict = _user_dict(updated)
             db.execute("COMMIT")
-            return jsonify({"user": _user_dict(updated)})
         except Exception:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+
+    migrated_count = 0
+    if should_migrate:
+        migrated_count = _migrate_legacy_owner_name_in_workspace(old_display, target_name, admin["username"])
+    return jsonify(
+        {
+            "user": updated_dict,
+            "migratedRecords": migrated_count,
+            "ambiguousLegacyName": ambiguous_legacy,
+        }
+    )
 
 
 @app.delete(PREFIX + "api/users/<username>")

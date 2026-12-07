@@ -117,6 +117,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
     accountName,
     currentUser,
     syncStatus,
+    conflictBackups,
     hasConflictBackup,
     downloadConflictBackup,
     clearConflictBackup,
@@ -336,12 +337,14 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                       ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
                       : syncStatus === "syncing"
                         ? "border-sky-200 bg-sky-50 text-sky-700"
-                        : "border-amber-200 bg-amber-50 text-amber-700"
+                        : syncStatus === "error"
+                          ? "border-rose-200 bg-rose-50 text-rose-700"
+                          : "border-amber-200 bg-amber-50 text-amber-700"
                   )}
                 >
                   {syncStatus === "syncing" ? (
                     <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  ) : syncStatus === "offline" || syncStatus === "conflict" ? (
+                  ) : syncStatus === "offline" || syncStatus === "conflict" || syncStatus === "error" ? (
                     <CloudOff className="h-3.5 w-3.5" />
                   ) : (
                     <Cloud className="h-3.5 w-3.5" />
@@ -354,19 +357,27 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                           ? "正在同步"
                           : syncStatus === "conflict"
                             ? "冲突已合并"
-                            : "离线缓存"
+                            : syncStatus === "error"
+                              ? "保存受阻"
+                              : "离线缓存"
                     )}
                   </span>
                 </button>
                 {hasConflictBackup && (
                   <button
                     type="button"
-                    onClick={downloadConflictBackup}
-                    title={t("下载未同步冲突备份 JSON")}
+                    onClick={() =>
+                      conflictBackups.length === 1
+                        ? downloadConflictBackup(conflictBackups[0].id)
+                        : setModal({ type: "demo-info" })
+                    }
+                    title={t("查看或下载未同步冲突备份")}
                     className="inline-flex h-9 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-800 shadow-hairline hover:bg-amber-100"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span className="hidden lg:inline">{t("冲突备份")}</span>
+                    <span className="hidden lg:inline">
+                      {t("冲突备份")} ({fmt(conflictBackups.length)})
+                    </span>
                   </button>
                 )}
               </div>
@@ -467,15 +478,15 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                     {t("数据与备份")}
                   </DropdownMenuItem>
                   {hasConflictBackup && (
-                    <DropdownMenuItem onSelect={downloadConflictBackup}>
+                    <DropdownMenuItem onSelect={() => downloadConflictBackup()}>
                       <Download className="h-4 w-4 text-amber-600" />
-                      {t("下载冲突备份")}
+                      {t("导出全部冲突备份")} ({fmt(conflictBackups.length)})
                     </DropdownMenuItem>
                   )}
                   {hasConflictBackup && (
-                    <DropdownMenuItem onSelect={clearConflictBackup}>
+                    <DropdownMenuItem onSelect={() => clearConflictBackup()}>
                       <Database className="h-4 w-4 text-slate-400" />
-                      {t("清除冲突备份")}
+                      {t("清除全部冲突备份")}
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem danger onSelect={() => logout(false)}>
