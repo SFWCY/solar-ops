@@ -149,42 +149,45 @@ export const DemoInfoModal: React.FC = () => {
                 : t("当前本机有 {0} 张工单的离线现场记录待联网同步。", fmt(offlinePendingCount))}
             </div>
             <div className="space-y-1.5">
-              {offlineWorkEntries.map((entry) => (
-                <div
-                  key={entry.ticketId}
-                  className="rounded border border-amber-200/80 bg-white/90 p-2 text-[11px] text-slate-700"
-                >
-                  <div className="flex items-center justify-between gap-2 font-medium text-slate-900">
-                    <span>
-                      {entry.ticketId}
-                      {entry.ticketTitle ? ` · ${entry.ticketTitle}` : ""}
-                    </span>
-                    <Badge tone={entry.status === "conflict" ? "rose" : "amber"}>
-                      {entry.status === "conflict" ? t("冲突待核对") : t("待同步")}
-                    </Badge>
+              {offlineWorkEntries.map((entry) => {
+                const entryKey = entry.entryId || entry.requestId || entry.ticketId;
+                return (
+                  <div
+                    key={entryKey}
+                    className="rounded border border-amber-200/80 bg-white/90 p-2 text-[11px] text-slate-700"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-medium text-slate-900">
+                      <span>
+                        {entry.ticketId}
+                        {entry.ticketTitle ? ` · ${entry.ticketTitle}` : ""}
+                      </span>
+                      <Badge tone={entry.status === "conflict" ? "rose" : "amber"}>
+                        {entry.status === "conflict" ? t("冲突待核对") : t("待同步")}
+                      </Badge>
+                    </div>
+                    {entry.conflictReason && (
+                      <div className="mt-1 text-rose-700">{t(entry.conflictReason)}</div>
+                    )}
+                    <div className="mt-1 line-clamp-2 text-slate-600">{entry.notes}</div>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => exportOfflineWork(entryKey)}
+                      >
+                        {t("导出备份 JSON")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => discardOfflineWork(entryKey)}
+                      >
+                        {t("移除记录")}
+                      </Button>
+                    </div>
                   </div>
-                  {entry.conflictReason && (
-                    <div className="mt-1 text-rose-700">{t(entry.conflictReason)}</div>
-                  )}
-                  <div className="mt-1 line-clamp-2 text-slate-600">{entry.notes}</div>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => exportOfflineWork(entry.ticketId)}
-                    >
-                      {t("导出备份 JSON")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => discardOfflineWork(entry.ticketId)}
-                    >
-                      {t("移除记录")}
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
