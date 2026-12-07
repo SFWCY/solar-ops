@@ -199,7 +199,7 @@ export const SitesPage: React.FC = () => {
                             <Badge tone={svc.shade}>{t(svc.label)}</Badge>
                             <div className="tabular-nums mt-1 text-[11.5px] font-medium text-slate-700">
                               {svc.remaining > 0
-                                ? t("剩余 {0}", formatRemainingTerm(svc.remaining, t, fmt))
+                                ? formatRemainingTerm(svc.remaining, t, fmt)
                                 : t("到期 {0}", site.service!.end)}
                             </div>
                           </div>

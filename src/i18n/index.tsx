@@ -78,6 +78,13 @@ const extraDictionary = `
 运维剩余时间|Remaining O&M term|เวลาบริการคงเหลือ
 未上传|Not uploaded|ยังไม่อัปโหลด
 已上传|Uploaded|อัปโหลดแล้ว
+低库存预警型号|Low-stock SKUs|รุ่นสต็อกต่ำ
+库存台账在管型号|Active catalog SKUs|รุ่นในคลังทั้งหมด
+{0} 户已发料|{0} households issued|เบิกแล้ว {0} ครัวเรือน
+{0} 户施工建档 · {1} 户已留存现场照片|{0} projects · {1} with field photos|{0} โครงการ · {1} มีรูปถ่ายหน้างาน
+{0} 个在管站点服务期分布|{0} active sites by O&M term|สัดส่วนระยะบริการ {0} ไซต์ที่ดูแล
+7 年运维期|7-Year O&M Term|ระยะบริการ 7 ปี
+全部|All|ทั้งหมด
 `;
 
 interface PatternEntry {

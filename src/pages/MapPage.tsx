@@ -115,8 +115,8 @@ export const MapPage: React.FC = () => {
   };
 
   const baseResults = useMemo(
-    () => computeMapItems(db, { mode, k, near, lat, lng, radius, when, phase: "", term: "" }),
-    [db, mode, k, near, lat, lng, radius, when]
+    () => computeMapItems(db, { mode, k: "", near, lat, lng, radius, when, phase: "", term: "" }),
+    [db, mode, near, lat, lng, radius, when]
   );
 
   const statusChips = useMemo(() => {
@@ -162,7 +162,9 @@ export const MapPage: React.FC = () => {
         key: "inspect",
         label: "待巡检",
         tone: "amber",
-        count: baseResults.filter((item) => item.tasks.some((tk) => tk.type === "巡检")).length,
+        count: baseResults.filter((item) =>
+          item.tasks.some((tk) => ["定期巡检", "专项检查", "组件清洗"].includes(tk.type))
+        ).length,
         active: k === "inspect",
         onClick: () => setQuery({ k: k === "inspect" ? "" : "inspect" }),
       },
@@ -170,7 +172,9 @@ export const MapPage: React.FC = () => {
         key: "repair",
         label: "待维修",
         tone: "rose",
-        count: baseResults.filter((item) => item.tasks.some((tk) => tk.type !== "巡检")).length,
+        count: baseResults.filter((item) =>
+          item.tasks.some((tk) => ["故障维修", "设备更换"].includes(tk.type))
+        ).length,
         active: k === "repair",
         onClick: () => setQuery({ k: k === "repair" ? "" : "repair" }),
       },
