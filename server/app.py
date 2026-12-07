@@ -174,6 +174,13 @@ def login_photo():
     return send_from_directory(ASSETS, "solar.jpg")
 
 
+@app.get(PREFIX + "fonts/<filename>")
+def login_font(filename):
+    if filename not in {"type.css", "instrument-sans.woff2", "noto-sans-sc-ui.woff2", "noto-sans-thai.woff2"}:
+        abort(404)
+    return send_from_directory(ASSETS / "fonts", filename)
+
+
 @app.get(MOBILE_ENTRY + "/")
 def canonical_mobile():
     return redirect(MOBILE_ENTRY)

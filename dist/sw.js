@@ -1,7 +1,8 @@
 "use strict";
-const cacheName = "rixun-core-9";
+const cacheName = "rixun-core-10";
 const files = [
   "./", "index.html", "mobile.html", "style.css", "solar.jpg", "data.js", "views.js", "map.js", "actions.js", "lifecycle-data.js", "construction.js", "warehouse.js", "locale-dictionary.js", "i18n.js", "app.js", "prd.md", "prd.en.md", "prd.th.md",
+  "fonts/type.css", "fonts/instrument-sans.woff2", "fonts/noto-sans-sc-ui.woff2", "fonts/noto-sans-thai.woff2",
   "vendor/leaflet.js", "vendor/leaflet.css", "vendor/lucide.js", "vendor/marked.js", "vendor/xlsx.js",
 ];
 self.addEventListener("install", (event) => {
