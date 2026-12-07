@@ -91,6 +91,51 @@ def state_connect():
     return db
 
 
+def _extract_photo_ids(text):
+    return set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", text or ""))
+
+
+def _extract_id_doc_photo_ids(db_obj):
+    pids = set()
+    construction = db_obj.get("construction") if isinstance(db_obj, dict) else None
+    if not isinstance(construction, list):
+        return pids
+    for job in construction:
+        if not isinstance(job, dict):
+            continue
+        survey = job.get("survey")
+        if not isinstance(survey, dict):
+            continue
+        doc_photos = survey.get("docPhotos")
+        if not isinstance(doc_photos, dict):
+            continue
+        for key in ("idCopy", "householdCopy"):
+            val = doc_photos.get(key)
+            if isinstance(val, str):
+                pids.update(_extract_photo_ids(val))
+            elif isinstance(val, list):
+                for entry in val:
+                    if isinstance(entry, str):
+                        pids.update(_extract_photo_ids(entry))
+    return pids
+
+
+def _promote_existing_id_doc_photos(sdb, id_doc_pids):
+    targets = sorted(set(id_doc_pids or []))
+    if not targets:
+        return 0
+    updated = 0
+    for start in range(0, len(targets), 400):
+        chunk = targets[start : start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = sdb.execute(
+            f"UPDATE photos SET scope='id_doc' WHERE photo_id IN ({placeholders}) AND scope!='id_doc'",
+            chunk,
+        )
+        updated += cur.rowcount or 0
+    return updated
+
+
 def init_db():
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(STATE / "accounts.sqlite3", timeout=10, isolation_level=None)) as db:
@@ -118,6 +163,21 @@ def init_db():
                     expires INTEGER NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS pending_owner_migrations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    old_name TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS ambiguous_legacy_names (
+                    legacy_name TEXT PRIMARY KEY,
+                    recorded_at INTEGER NOT NULL
+                )
+            """)
             existing_cols = {
                 row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
             }
@@ -135,8 +195,8 @@ def init_db():
                 "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1"
             ).fetchone()[0]
             total_count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            now_ts = int(time.time())
             if total_count > 0 and admin_count == 0:
-                now_ts = int(time.time())
                 db.execute(
                     """
                     UPDATE users
@@ -146,6 +206,19 @@ def init_db():
                         created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END
                     """,
                     (now_ts,),
+                )
+            dup_rows = db.execute(
+                """
+                SELECT CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END AS eff_name
+                FROM users
+                GROUP BY eff_name
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+            for dr in dup_rows:
+                db.execute(
+                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                    (dr["eff_name"], now_ts),
                 )
             db.execute("COMMIT")
         except Exception:
@@ -190,6 +263,13 @@ def init_db():
                     accessed_at INTEGER NOT NULL
                 )
             """)
+            ws_row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
+            if ws_row and ws_row["payload"]:
+                try:
+                    existing_ws = json.loads(ws_row["payload"])
+                    _promote_existing_id_doc_photos(sdb, _extract_id_doc_photo_ids(existing_ws))
+                except Exception:
+                    pass
             sdb.execute("COMMIT")
         except Exception:
             if sdb.in_transaction:
@@ -447,35 +527,6 @@ def _has_inline_id_doc(db_obj):
     return False
 
 
-def _extract_photo_ids(text):
-    return set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", text or ""))
-
-
-def _extract_id_doc_photo_ids(db_obj):
-    pids = set()
-    construction = db_obj.get("construction")
-    if not isinstance(construction, list):
-        return pids
-    for job in construction:
-        if not isinstance(job, dict):
-            continue
-        survey = job.get("survey")
-        if not isinstance(survey, dict):
-            continue
-        doc_photos = survey.get("docPhotos")
-        if not isinstance(doc_photos, dict):
-            continue
-        for key in ("idCopy", "householdCopy"):
-            val = doc_photos.get(key)
-            if isinstance(val, str):
-                pids.update(_extract_photo_ids(val))
-            elif isinstance(val, list):
-                for entry in val:
-                    if isinstance(entry, str):
-                        pids.update(_extract_photo_ids(entry))
-    return pids
-
-
 def _find_missing_photo_refs(sdb, photo_ids):
     referenced = sorted(set(photo_ids or []))
     if not referenced:
@@ -571,6 +622,35 @@ def _migrate_legacy_owner_name_in_workspace(old_name, username, actor):
             raise
 
 
+def _drain_pending_owner_migrations(target_username=None):
+    total_migrated = 0
+    with closing(accounts_write_connect()) as adb:
+        if target_username:
+            pending_rows = adb.execute(
+                "SELECT id, old_name, username, actor FROM pending_owner_migrations WHERE username=? ORDER BY id ASC",
+                (target_username,),
+            ).fetchall()
+        else:
+            pending_rows = adb.execute(
+                "SELECT id, old_name, username, actor FROM pending_owner_migrations ORDER BY id ASC"
+            ).fetchall()
+    for prow in pending_rows:
+        changed = _migrate_legacy_owner_name_in_workspace(
+            prow["old_name"], prow["username"], prow["actor"]
+        )
+        total_migrated += changed
+        with closing(accounts_write_connect()) as adb:
+            adb.execute("BEGIN IMMEDIATE")
+            try:
+                adb.execute("DELETE FROM pending_owner_migrations WHERE id=?", (prow["id"],))
+                adb.execute("COMMIT")
+            except Exception:
+                if adb.in_transaction:
+                    adb.execute("ROLLBACK")
+                raise
+    return total_migrated
+
+
 def cleanup_orphan_photos(sdb, grace_seconds=86400):
     cutoff = int(time.time()) - max(0, int(grace_seconds))
     orphans = []
@@ -606,6 +686,7 @@ def get_state():
     _user, err = require_api_user()
     if err:
         return err
+    _drain_pending_owner_migrations()
     row = state_db_conn().execute(
         "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
     ).fetchone()
@@ -797,7 +878,9 @@ def put_state():
                 409,
             )
         else:
+            existing_obj = json.loads(row["payload"]) if row["payload"] else {}
             existing_refs = _extract_photo_ids(row["payload"])
+            existing_id_doc_pids = _extract_id_doc_photo_ids(existing_obj)
             missing_photos = _find_missing_photo_refs(sdb, incoming_refs - existing_refs)
             if missing_photos:
                 sdb.execute("ROLLBACK")
@@ -811,7 +894,9 @@ def put_state():
                     ),
                     422,
                 )
-            invalid_id_docs = _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs)
+            invalid_id_docs = _find_invalid_id_doc_scopes(
+                sdb, id_doc_pids - existing_id_doc_pids, existing_refs
+            )
             if invalid_id_docs:
                 sdb.execute("ROLLBACK")
                 return (
@@ -824,6 +909,7 @@ def put_state():
                     ),
                     400,
                 )
+            _promote_existing_id_doc_photos(sdb, existing_id_doc_pids)
             new_version = base_version + 1
             generation = row["generation"]
             sdb.execute(
@@ -1059,8 +1145,12 @@ def list_staff():
     _user, err = require_api_user()
     if err:
         return err
-    rows = db_conn().execute(
+    db = db_conn()
+    rows = db.execute(
         "SELECT username, display_name, role, team FROM users WHERE active=1 ORDER BY created_at ASC, username ASC"
+    ).fetchall()
+    amb_rows = db.execute(
+        "SELECT legacy_name FROM ambiguous_legacy_names ORDER BY legacy_name ASC"
     ).fetchall()
     return jsonify(
         {
@@ -1072,7 +1162,8 @@ def list_staff():
                     "team": row["team"] or "",
                 }
                 for row in rows
-            ]
+            ],
+            "ambiguousLegacyNames": [row["legacy_name"] for row in amb_rows],
         }
     )
 
@@ -1120,6 +1211,15 @@ def create_user():
                 "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
                 (username, generate_password_hash(password), display_name, role, team, now_ts),
             )
+            same_name_count = db.execute(
+                "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+                (display_name,),
+            ).fetchone()[0]
+            if same_name_count > 1:
+                db.execute(
+                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                    (display_name, now_ts),
+                )
             row = db.execute(
                 "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
                 (username,),
@@ -1192,21 +1292,49 @@ def update_user(username):
                     db.execute("ROLLBACK")
                     return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
 
+            now_ts = int(time.time())
             old_display = (existing["display_name"] or "").strip() or target_name
             if old_display != display_name and old_display != target_name:
+                already_ambiguous = db.execute(
+                    "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?",
+                    (old_display,),
+                ).fetchone()
                 matches_count = db.execute(
                     "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
                     (old_display,),
                 ).fetchone()[0]
-                if matches_count == 1:
-                    should_migrate = True
-                elif matches_count > 1:
+                if already_ambiguous or matches_count > 1:
+                    ambiguous_legacy = True
+                    db.execute(
+                        "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                        (old_display, now_ts),
+                    )
+                elif matches_count == 1:
+                    db.execute(
+                        "INSERT INTO pending_owner_migrations (old_name, username, actor, created_at) VALUES (?, ?, ?, ?)",
+                        (old_display, target_name, admin["username"], now_ts),
+                    )
+            else:
+                if db.execute(
+                    "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?",
+                    (display_name,),
+                ).fetchone():
                     ambiguous_legacy = True
 
             db.execute(
                 "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
                 (display_name, role, team, 1 if active else 0, target_name),
             )
+            new_same_count = db.execute(
+                "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+                (display_name,),
+            ).fetchone()[0]
+            if new_same_count > 1:
+                ambiguous_legacy = True
+                db.execute(
+                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                    (display_name, now_ts),
+                )
             if new_pw:
                 db.execute(
                     "UPDATE users SET password_hash=? WHERE username=?",
@@ -1227,9 +1355,7 @@ def update_user(username):
                 db.execute("ROLLBACK")
             raise
 
-    migrated_count = 0
-    if should_migrate:
-        migrated_count = _migrate_legacy_owner_name_in_workspace(old_display, target_name, admin["username"])
+    migrated_count = _drain_pending_owner_migrations(target_username=target_name)
     return jsonify(
         {
             "user": updated_dict,

@@ -50,17 +50,47 @@ export interface ConflictBackupEntry {
   conflictedDb: OpsDatabase;
 }
 
-function getTabId(): string {
+let claimedTabId: string | null = null;
+
+function getTabId(accountName?: string): string {
+  if (claimedTabId) return claimedTabId;
   const key = "rixun-tab-id";
+  const hbPrefix = `rixun-tab-alive:${accountName || "_anon"}:`;
+  const makeFresh = () =>
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+  let chosen = "";
   try {
     const existing = window.sessionStorage.getItem(key);
-    if (existing) return existing;
-    const created = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    window.sessionStorage.setItem(key, created);
-    return created;
+    if (existing) {
+      let ownedByLiveTab = false;
+      try {
+        const hbRaw = localStorage.getItem(`${hbPrefix}${existing}`);
+        const hbTs = hbRaw ? Number(hbRaw) : 0;
+        if (hbTs && Date.now() - hbTs <= 7000) {
+          ownedByLiveTab = true;
+        }
+      } catch {
+        // ignore localStorage read failure
+      }
+      if (!ownedByLiveTab) {
+        chosen = existing;
+      }
+    }
+    if (!chosen) {
+      chosen = makeFresh();
+      window.sessionStorage.setItem(key, chosen);
+    }
   } catch {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    chosen = makeFresh();
   }
+  try {
+    localStorage.setItem(`${hbPrefix}${chosen}`, String(Date.now()));
+  } catch {
+    // ignore storage quota warning
+  }
+  claimedTabId = chosen;
+  return chosen;
 }
 
 function readConflictBackupsFromStorage(backupKey: string): ConflictBackupEntry[] {
@@ -98,16 +128,7 @@ function writeConflictBackupsToStorage(backupKey: string, entries: ConflictBacku
     localStorage.removeItem(backupKey);
     return;
   }
-  let candidate = entries;
-  while (candidate.length > 0) {
-    try {
-      localStorage.setItem(backupKey, JSON.stringify(candidate));
-      return;
-    } catch {
-      if (candidate.length === 1) throw new Error("Conflict backup storage quota exceeded");
-      candidate = candidate.slice(1);
-    }
-  }
+  localStorage.setItem(backupKey, JSON.stringify(entries));
 }
 
 export type ModalState =
@@ -554,7 +575,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 }) => {
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
-  const tabId = useMemo(() => getTabId(), []);
+  const tabId = useMemo(() => getTabId(accountName), [accountName]);
   const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
   const pendingPrefix = useMemo(
     () => (accountName ? `rixun-pending-sync:${accountName}:tab:` : ""),
@@ -632,6 +653,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       : null
   );
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
+  const [ambiguousLegacyNames, setAmbiguousLegacyNames] = useState<string[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
@@ -747,8 +769,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   );
 
   const saveConflictBackupSnapshot = useCallback(
-    (reason: string, latestDb: OpsDatabase) => {
-      if (!backupKey) return;
+    (reason: string, latestDb: OpsDatabase): boolean => {
+      if (!backupKey) return false;
       try {
         const current = readConflictBackupsFromStorage(backupKey);
         const entry: ConflictBackupEntry = {
@@ -760,8 +782,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         const next = [...current, entry];
         writeConflictBackupsToStorage(backupKey, next);
         setConflictBackups(readConflictBackupsFromStorage(backupKey));
+        return true;
       } catch {
-        // ignore backup quota failure
+        return false;
       }
     },
     [backupKey]
@@ -905,18 +928,28 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
               updatedAt: number;
             };
             localStorage.removeItem(item.storageKeyName);
-            applyRemoteDb(
-              snapshot,
-              payload.version,
-              typeof payload.generation === "number" ? payload.generation : serverGenerationRef.current,
-              payload.updatedAt
-            );
-            serverUninitializedRef.current = false;
+            if (pendingBaseVersionRef.current === null && !inFlightRef.current) {
+              applyRemoteDb(
+                snapshot,
+                payload.version,
+                typeof payload.generation === "number" ? payload.generation : serverGenerationRef.current,
+                payload.updatedAt
+              );
+              serverUninitializedRef.current = false;
+            }
             continue;
           }
           if (res.status === 409 || res.status === 400 || res.status === 422 || res.status === 413) {
             const errBody = await res.json().catch(() => ({} as { error?: string }));
-            saveConflictBackupSnapshot(errBody.error || `orphan_http_${res.status}`, snapshot);
+            const saved = saveConflictBackupSnapshot(
+              errBody.error || `orphan_http_${res.status}`,
+              snapshot
+            );
+            if (!saved) {
+              setSyncStatus("error");
+              showToast("浏览器存储空间不足，无法写入冲突备份；已保留原始离线待传记录，请清理空间后重试。");
+              return;
+            }
             localStorage.removeItem(item.storageKeyName);
             showToast("检测到已关闭标签页的未同步离线修改，已保存至冲突备份。");
             continue;
@@ -1052,12 +1085,17 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
             db?: OpsDatabase | null;
           };
           const latestLocalDb = structuredClone(dbRef.current);
+          const saved = saveConflictBackupSnapshot(conflict.error || "conflict", latestLocalDb);
+          if (!saved) {
+            setSyncStatus("error");
+            showToast("浏览器存储空间不足，无法保存冲突备份；已保留当前页面修改，请清理空间后再同步。");
+            return;
+          }
           pendingBaseVersionRef.current = null;
           pendingBaseGenerationRef.current = null;
           pendingInitializeRef.current = false;
           pendingIdRef.current = "";
           persistPending(null, null, latestLocalDb, sentPendingId, false);
-          saveConflictBackupSnapshot(conflict.error || "conflict", latestLocalDb);
           const nextGen =
             typeof conflict.generation === "number" ? conflict.generation : serverGenerationRef.current;
           if (conflict.db) {
@@ -1102,7 +1140,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     try {
       const res = await apiFetch("api/staff");
       if (res.ok) {
-        const data = (await res.json()) as { staff?: StaffMember[] };
+        const data = (await res.json()) as {
+          staff?: StaffMember[];
+          ambiguousLegacyNames?: string[];
+        };
         if (Array.isArray(data.staff)) {
           setStaffList(data.staff);
           const mine = data.staff.find((s) => s.username === accountName);
@@ -1113,6 +1154,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
                 : prev
             );
           }
+        }
+        if (Array.isArray(data.ambiguousLegacyNames)) {
+          setAmbiguousLegacyNames(data.ambiguousLegacyNames);
         }
       }
     } catch {
@@ -1483,8 +1527,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     const onOnline = () => {
       setOnline(true);
       void (async () => {
-        await recoverOrphanedPendingTabs();
         await flushPendingSync();
+        await recoverOrphanedPendingTabs();
         resumeOffline();
         await refreshFromServer(true);
         await reloadStaff();
@@ -1537,6 +1581,9 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         // ignore
       }
       if (!cancelled) await reloadStaff();
+      if (!cancelled && pendingBaseVersionRef.current !== null) {
+        await flushPendingSync();
+      }
       if (!cancelled) await recoverOrphanedPendingTabs();
       if (!cancelled) {
         await refreshFromServer(true);
@@ -1585,6 +1632,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const ambiguousNameSet = useMemo(() => new Set(ambiguousLegacyNames), [ambiguousLegacyNames]);
+
   const staffDirectory = useMemo<StaffDirectoryEntry[]>(() => {
     const roleLabelMap: Record<PlatformUser["role"], string> = {
       admin: "管理员",
@@ -1602,39 +1651,59 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         team: s.team || "",
         username: s.username,
       });
-      if (!uniqueNameToUsername.has(name)) {
+      if (ambiguousNameSet.has(name)) {
+        uniqueNameToUsername.set(name, null);
+      } else if (!uniqueNameToUsername.has(name)) {
         uniqueNameToUsername.set(name, s.username);
       } else {
         uniqueNameToUsername.set(name, null);
       }
     }
     const resolveToExisting = (ref: string) =>
-      byId.has(ref) || Boolean(uniqueNameToUsername.get(ref));
+      byId.has(ref) || (!ambiguousNameSet.has(ref) && Boolean(uniqueNameToUsername.get(ref)));
 
     for (const tk of db.tickets) {
       if (tk.owner && !resolveToExisting(tk.owner)) {
-        byId.set(tk.owner, { id: tk.owner, name: tk.owner, roleLabel: "历史指派人", team: "", legacy: true });
+        byId.set(tk.owner, {
+          id: tk.owner,
+          name: tk.owner,
+          roleLabel: ambiguousNameSet.has(tk.owner) ? "待核对（同名历史）" : "历史指派人",
+          team: "",
+          legacy: true,
+        });
       }
     }
     for (const s of db.sites) {
       if (s.owner && !resolveToExisting(s.owner)) {
-        byId.set(s.owner, { id: s.owner, name: s.owner, roleLabel: "历史负责人", team: "", legacy: true });
+        byId.set(s.owner, {
+          id: s.owner,
+          name: s.owner,
+          roleLabel: ambiguousNameSet.has(s.owner) ? "待核对（同名历史）" : "历史负责人",
+          team: "",
+          legacy: true,
+        });
       }
     }
     for (const pl of db.plans) {
       if (pl.owner && !resolveToExisting(pl.owner)) {
-        byId.set(pl.owner, { id: pl.owner, name: pl.owner, roleLabel: "历史负责人", team: "", legacy: true });
+        byId.set(pl.owner, {
+          id: pl.owner,
+          name: pl.owner,
+          roleLabel: ambiguousNameSet.has(pl.owner) ? "待核对（同名历史）" : "历史负责人",
+          team: "",
+          legacy: true,
+        });
       }
     }
     return Array.from(byId.values());
-  }, [staffList, db.tickets, db.sites, db.plans]);
+  }, [staffList, db.tickets, db.sites, db.plans, ambiguousNameSet]);
 
   const { staffByIdMap, uniqueNameMap } = useMemo(() => {
     const byId = new Map<string, StaffDirectoryEntry>();
     const nameCounts = new Map<string, StaffDirectoryEntry[]>();
     for (const entry of staffDirectory) {
       byId.set(entry.id, entry);
-      if (entry.username) {
+      if (entry.username && !ambiguousNameSet.has(entry.name)) {
         const list = nameCounts.get(entry.name) || [];
         list.push(entry);
         nameCounts.set(entry.name, list);
@@ -1642,10 +1711,12 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     }
     const uniqueNames = new Map<string, StaffDirectoryEntry>();
     for (const [name, list] of nameCounts.entries()) {
-      if (list.length === 1) uniqueNames.set(name, list[0]);
+      if (list.length === 1 && !ambiguousNameSet.has(name)) {
+        uniqueNames.set(name, list[0]);
+      }
     }
     return { staffByIdMap: byId, uniqueNameMap: uniqueNames };
-  }, [staffDirectory]);
+  }, [staffDirectory, ambiguousNameSet]);
 
   const canonicalPersonId = useCallback(
     (personRef?: string) => {
