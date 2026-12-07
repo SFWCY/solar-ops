@@ -95,14 +95,11 @@ export const DemoInfoModal: React.FC = () => {
     modal,
     closeModal,
     currentUser,
-    conflictBackups,
-    hasConflictBackup,
-    downloadConflictBackup,
-    clearConflictBackup,
+    offlinePendingCount,
     resetWorkspace,
     showToast,
   } = useOps();
-  const { lang, t, fmt } = useI18n();
+  const { t, fmt } = useI18n();
   const [confirmBlank, setConfirmBlank] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const isAdmin = currentUser?.role === "admin";
@@ -120,12 +117,6 @@ export const DemoInfoModal: React.FC = () => {
     }
   };
 
-  const formatBackupTime = (ms: number) =>
-    new Intl.DateTimeFormat(lang, {
-      dateStyle: "short",
-      timeStyle: "medium",
-    }).format(new Date(ms));
-
   return (
     <Dialog
       open={modal.type === "demo-info"}
@@ -135,68 +126,17 @@ export const DemoInfoModal: React.FC = () => {
           closeModal();
         }
       }}
-      title={t("数据与备份")}
+      title={t("数据管理")}
       maxWidthClass="max-w-md"
     >
       <div className="space-y-4">
         <Callout>
-          {t("初始站点和工单为虚构演示数据。登录后新建勘查、施工照片、库存与工单修改会自动压缩并同步至服务端，支持手机与电脑端共享查看。")}
+          {t("业务台账已全面接入服务端 SQLite 关系数据库，所有站点、勘查、施工、工单与仓库流水均按事务独立落盘并实时共享。初始站点和工单为虚构演示数据，管理员可在下方重置为空白生产台账。")}
         </Callout>
 
-        {hasConflictBackup && (
-          <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-[13px]">
-            <div className="flex items-center justify-between gap-2">
-              <div className="font-semibold text-amber-900">
-                {t("检测到本机冲突备份")} ({fmt(conflictBackups.length)})
-              </div>
-              {conflictBackups.length > 1 && (
-                <div className="flex items-center gap-1">
-                  <Button variant="secondary" size="sm" onClick={() => downloadConflictBackup()}>
-                    {t("导出全部")}
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={() => clearConflictBackup()}>
-                    {t("全部清除")}
-                  </Button>
-                </div>
-              )}
-            </div>
-            <p className="text-xs text-amber-800">
-              {t("由于多端并发修改或管理员重置工作区，系统已按冲突事件逐条保留本机未上传的快照。可先下载核对后再逐条清理。")}
-            </p>
-            <div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
-              {conflictBackups.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="flex items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="tabular-nums font-medium text-slate-900">
-                      {formatBackupTime(entry.savedAt)}
-                    </div>
-                    <div className="truncate font-mono text-[11px] text-slate-500">
-                      {entry.reason} · {t("{0} 个站点", fmt(entry.conflictedDb.sites?.length || 0))} /{" "}
-                      {t("{0} 张工单", fmt(entry.conflictedDb.tickets?.length || 0))}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => downloadConflictBackup(entry.id)}
-                    >
-                      {t("下载")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => clearConflictBackup(entry.id)}
-                    >
-                      {t("删除")}
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
+        {offlinePendingCount > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-800">
+            {t("当前本机有 {0} 张工单的离线现场记录待联网同步。", fmt(offlinePendingCount))}
           </div>
         )}
 

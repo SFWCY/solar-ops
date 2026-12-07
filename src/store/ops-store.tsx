@@ -2,15 +2,23 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import {
   buildTeams,
   d,
-  dayShift,
-  defaultChecks,
   emptyDatabase,
   migrateLifecycle,
-  now,
   seedData,
-  statusLabels,
-  today,
 } from "@/data/seed";
+import { useI18n } from "@/i18n";
+import { isOverdueTicket } from "@/lib/geo";
+import type {
+  OpsDatabase,
+  Plan,
+  PlatformUser,
+  ReminderItem,
+  Site,
+  Sku,
+  Ticket,
+  TicketStatus,
+  WorkDraft,
+} from "@/types/ops";
 
 export interface StaffMember {
   username: string;
@@ -27,109 +35,17 @@ export interface StaffDirectoryEntry {
   username?: string;
   legacy?: boolean;
 }
-import { useI18n } from "@/i18n";
-import { isOverdueTicket } from "@/lib/geo";
-import type {
-  OpsDatabase,
-  Plan,
-  PlatformUser,
-  ReminderItem,
-  Site,
-  Sku,
-  Ticket,
-  TicketStatus,
-  WorkDraft,
-} from "@/types/ops";
 
-export type SyncStatus = "synced" | "syncing" | "offline" | "conflict" | "error";
-
-export interface ConflictBackupEntry {
-  id: string;
+export interface OfflineWorkEntry {
+  ticketId: string;
+  notes: string;
+  photos: string[];
+  results: string[];
+  alertFollowup: boolean;
   savedAt: number;
-  reason: string;
-  conflictedDb: OpsDatabase;
 }
 
-let claimedTabId: string | null = null;
-
-function getTabId(accountName?: string): string {
-  if (claimedTabId) return claimedTabId;
-  const key = "rixun-tab-id";
-  const hbPrefix = `rixun-tab-alive:${accountName || "_anon"}:`;
-  const makeFresh = () =>
-    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-
-  let chosen = "";
-  try {
-    const existing = window.sessionStorage.getItem(key);
-    if (existing) {
-      let ownedByLiveTab = false;
-      try {
-        const hbRaw = localStorage.getItem(`${hbPrefix}${existing}`);
-        const hbTs = hbRaw ? Number(hbRaw) : 0;
-        if (hbTs && Date.now() - hbTs <= 7000) {
-          ownedByLiveTab = true;
-        }
-      } catch {
-        // ignore localStorage read failure
-      }
-      if (!ownedByLiveTab) {
-        chosen = existing;
-      }
-    }
-    if (!chosen) {
-      chosen = makeFresh();
-      window.sessionStorage.setItem(key, chosen);
-    }
-  } catch {
-    chosen = makeFresh();
-  }
-  try {
-    localStorage.setItem(`${hbPrefix}${chosen}`, String(Date.now()));
-  } catch {
-    // ignore storage quota warning
-  }
-  claimedTabId = chosen;
-  return chosen;
-}
-
-function readConflictBackupsFromStorage(backupKey: string): ConflictBackupEntry[] {
-  if (!backupKey) return [];
-  try {
-    const raw = localStorage.getItem(backupKey);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (item): item is ConflictBackupEntry =>
-          Boolean(item && typeof item === "object" && "conflictedDb" in item && "id" in item)
-      );
-    }
-    if (parsed && typeof parsed === "object" && "conflictedDb" in parsed) {
-      const legacy = parsed as { savedAt?: number; reason?: string; conflictedDb: OpsDatabase };
-      return [
-        {
-          id: `legacy-${legacy.savedAt || Date.now()}`,
-          savedAt: legacy.savedAt || Date.now(),
-          reason: legacy.reason || "conflict",
-          conflictedDb: legacy.conflictedDb,
-        },
-      ];
-    }
-  } catch {
-    // ignore malformed backup storage
-  }
-  return [];
-}
-
-function writeConflictBackupsToStorage(backupKey: string, entries: ConflictBackupEntry[]) {
-  if (!backupKey) return;
-  if (entries.length === 0) {
-    localStorage.removeItem(backupKey);
-    return;
-  }
-  localStorage.setItem(backupKey, JSON.stringify(entries));
-}
+export type SyncStatus = "synced" | "syncing" | "offline" | "error";
 
 export type ModalState =
   | { type: "none" }
@@ -207,51 +123,38 @@ export function getStorageKey(accountName?: string): string {
   return accountName ? `rixun-demo-v1:${accountName}` : "rixun-demo-v1";
 }
 
-function loadDatabase(storageKey: string): OpsDatabase {
+function loadDatabase(storageKey: string, accountName?: string): OpsDatabase {
   try {
     const raw = localStorage.getItem(storageKey);
     if (raw) return migrateLifecycle(JSON.parse(raw) as OpsDatabase);
   } catch {
-    // fallback to seed
+    // fallback below
   }
-  return seedData();
+  return accountName ? emptyDatabase() : seedData();
 }
 
-export function nextId(records: { id: string }[], prefix: string, floor = 0, width = 2): string {
-  const max = records.reduce((best, item) => {
-    if (!item.id.startsWith(prefix)) return best;
-    const suffix = item.id.slice(prefix.length);
-    return /^\d+$/.test(suffix) && suffix.length <= 12 ? Math.max(best, Number(suffix)) : best;
-  }, floor);
-  return prefix + String(max + 1).padStart(width, "0");
-}
-
-export function appendLog(ticket: Ticket, label: string) {
-  ticket.log = [{ label, at: now() }, ...(ticket.log || [])];
-}
-
-export function applyTicketStatus(
-  next: OpsDatabase,
-  ticket: Ticket,
-  target: TicketStatus,
-  reason = ""
-) {
-  const statusWas = ticket.status;
-  if (target === "paused") ticket.resumeStatus = statusWas;
-  ticket.status = target;
-  if (target === "done") {
-    ticket.completed = today;
-    const plan = next.plans.find((entry) => entry.id === ticket.planId);
-    if (plan && plan.date === ticket.occurrence) {
-      plan.date = dayShift(plan.mode === "固定周期" ? ticket.occurrence! : today, plan.cycle);
+function readOfflineWorkMap(offlineKey: string): Record<string, OfflineWorkEntry> {
+  if (!offlineKey) return {};
+  try {
+    const raw = localStorage.getItem(offlineKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, OfflineWorkEntry>;
     }
-  } else if (statusWas === "done") {
-    ticket.completed = "";
+  } catch {
+    // ignore malformed cache
   }
-  appendLog(
-    ticket,
-    `${statusLabels[statusWas]} → ${statusLabels[target]}${reason ? " · " + reason : ""}`
-  );
+  return {};
+}
+
+function writeOfflineWorkMap(offlineKey: string, next: Record<string, OfflineWorkEntry>) {
+  if (!offlineKey) return;
+  if (Object.keys(next).length === 0) {
+    localStorage.removeItem(offlineKey);
+  } else {
+    localStorage.setItem(offlineKey, JSON.stringify(next));
+  }
 }
 
 async function encodeCanvasJpeg(
@@ -305,17 +208,15 @@ export async function compressJpegBlob(file: File): Promise<{ blob: Blob; dataUr
   }
 }
 
-export async function compressJpeg(file: File): Promise<string> {
-  const { dataUrl } = await compressJpegBlob(file);
-  return dataUrl;
-}
-
 export async function uploadCompressedPhoto(
   file: File,
   scope: "field" | "id_doc" = "field"
 ): Promise<string> {
   const { blob, dataUrl } = await compressJpegBlob(file);
   if (!getAccountName() || (typeof navigator !== "undefined" && !navigator.onLine)) {
+    if (scope === "id_doc") {
+      throw new Error("证件附件仅限联网状态下上传至服务端安全存储。");
+    }
     return dataUrl;
   }
   const res = await apiFetch(`api/photos?scope=${encodeURIComponent(scope)}`, {
@@ -358,99 +259,6 @@ async function uploadDataUrlPhoto(dataUrl: string, scope: "field" | "id_doc"): P
   return payload.url;
 }
 
-function replaceDataUrlInDb(
-  target: OpsDatabase,
-  oldUrl: string,
-  newUrl: string,
-  scope: "field" | "id_doc"
-) {
-  if (scope === "id_doc") {
-    for (const job of target.construction) {
-      if (job.survey?.docPhotos) {
-        for (const key of ["idCopy", "householdCopy"]) {
-          if (job.survey.docPhotos[key] === oldUrl) {
-            job.survey.docPhotos[key] = newUrl;
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  for (const tk of target.tickets) {
-    if (Array.isArray(tk.photos)) {
-      tk.photos = tk.photos.map((p) => (p === oldUrl ? newUrl : p));
-    }
-  }
-  for (const job of target.construction) {
-    if (job.survey?.docPhotos) {
-      for (const key of Object.keys(job.survey.docPhotos)) {
-        if (key !== "idCopy" && key !== "householdCopy" && job.survey.docPhotos[key] === oldUrl) {
-          job.survey.docPhotos[key] = newUrl;
-        }
-      }
-    }
-    if (Array.isArray(job.entries)) {
-      for (const entry of job.entries) {
-        if (Array.isArray(entry.photos)) {
-          entry.photos = entry.photos.map((p) => (p === oldUrl ? newUrl : p));
-        }
-        if (entry.evidencePhotos) {
-          for (const key of Object.keys(entry.evidencePhotos)) {
-            entry.evidencePhotos[key] = entry.evidencePhotos[key].map((p) =>
-              p === oldUrl ? newUrl : p
-            );
-          }
-        }
-      }
-    }
-  }
-}
-
-async function materializeInlinePhotos(
-  snapshot: OpsDatabase,
-  onUploaded: (oldUrl: string, newUrl: string, scope: "field" | "id_doc") => void
-): Promise<boolean> {
-  const pending: { url: string; scope: "field" | "id_doc" }[] = [];
-  const seen = new Set<string>();
-  const collect = (val: unknown, scope: "field" | "id_doc") => {
-    if (typeof val !== "string" || !val.trim().toLowerCase().startsWith("data:image/")) return;
-    const dedupKey = `${scope}::${val}`;
-    if (!seen.has(dedupKey)) {
-      seen.add(dedupKey);
-      pending.push({ url: val, scope });
-    }
-  };
-
-  for (const tk of snapshot.tickets) {
-    (tk.photos || []).forEach((p) => collect(p, "field"));
-  }
-  for (const job of snapshot.construction) {
-    if (job.survey?.docPhotos) {
-      for (const [key, val] of Object.entries(job.survey.docPhotos)) {
-        const scope = key === "idCopy" || key === "householdCopy" ? "id_doc" : "field";
-        collect(val, scope);
-      }
-    }
-    for (const entry of job.entries || []) {
-      (entry.photos || []).forEach((p) => collect(p, "field"));
-      if (entry.evidencePhotos) {
-        Object.values(entry.evidencePhotos).forEach((arr) =>
-          (arr || []).forEach((p) => collect(p, "field"))
-        );
-      }
-    }
-  }
-
-  if (pending.length === 0) return false;
-  for (const item of pending) {
-    const uploadedUrl = await uploadDataUrlPhoto(item.url, item.scope);
-    replaceDataUrlInDb(snapshot, item.url, uploadedUrl, item.scope);
-    onUploaded(item.url, uploadedUrl, item.scope);
-  }
-  return true;
-}
-
 export function computeStockBalance(db: OpsDatabase): Map<string, number> {
   const quantities = new Map<string, number>(db.skus.map((sku) => [sku.id, 0]));
   for (const movement of db.stockMoves) {
@@ -467,7 +275,7 @@ export function computeStockAlerts(db: OpsDatabase): Sku[] {
   return db.skus.filter((sku) => (balance.get(sku.id) || 0) < sku.min);
 }
 
-export function computeReminders(db: OpsDatabase): ReminderItem[] {
+export function computeReminders(db: OpsDatabase, todayStr: string): ReminderItem[] {
   const late: ReminderItem[] = db.tickets.filter(isOverdueTicket).map((ticket) => ({
     id: `late-${ticket.id}`,
     label: ticket.title,
@@ -483,7 +291,7 @@ export function computeReminders(db: OpsDatabase): ReminderItem[] {
       id: `plan-${plan.id}`,
       label: plan.name,
       description: `${
-        plan.date < today
+        plan.date < todayStr
           ? "巡检计划逾期"
           : plan.date <= d(1)
             ? "提醒执行"
@@ -502,7 +310,7 @@ export function computeReminders(db: OpsDatabase): ReminderItem[] {
       .map((device, idx) => ({
         id: `dev-${site.id}-${idx}`,
         label: site.name,
-        description: `${device.warranty < today ? "质保已到期" : "质保即将到期"} · ${device.warranty}`,
+        description: `${device.warranty < todayStr ? "质保已到期" : "质保即将到期"} · ${device.warranty}`,
         href: `#/site?id=${encodeURIComponent(site.id)}`,
         tone: "sky" as const,
         badge: "质保",
@@ -534,12 +342,15 @@ interface OpsContextValue {
   reloadStaff: () => Promise<void>;
   syncStatus: SyncStatus;
   lastSyncedAt: number | null;
-  conflictBackups: ConflictBackupEntry[];
-  hasConflictBackup: boolean;
-  downloadConflictBackup: (id?: string) => void;
-  clearConflictBackup: (id?: string) => void;
+  offlinePendingCount: number;
   refreshFromServer: (silent?: boolean) => Promise<void>;
   resetWorkspace: (mode?: "blank" | "uninitialized") => Promise<void>;
+  apiMutate: <T = Record<string, unknown>>(
+    path: string,
+    method: "POST" | "PATCH" | "PUT" | "DELETE",
+    body?: unknown
+  ) => Promise<T>;
+  queueOfflineWork: (entry: Omit<OfflineWorkEntry, "savedAt">) => void;
   tech: string;
   setTech: (next: string) => void;
   online: boolean;
@@ -548,7 +359,6 @@ interface OpsContextValue {
   closeModal: () => void;
   toastMessage: ToastMessage | null;
   showToast: (text: string) => void;
-  saveChange: <T>(mutator: (draft: OpsDatabase) => T) => T;
   getSite: (id: string | undefined) => Site | undefined;
   getTicket: (id: string | undefined) => Ticket | undefined;
   getPlan: (id: string | undefined) => Plan | undefined;
@@ -556,8 +366,8 @@ interface OpsContextValue {
   getDraft: (ticketId: string) => WorkDraft | null;
   writeDraft: (ticketId: string, draft: WorkDraft) => void;
   clearDraft: (ticketId: string) => void;
-  transitionTicket: (ticketId: string, target: TicketStatus, reason?: string) => void;
-  generatePlans: (manual?: boolean) => void;
+  transitionTicket: (ticketId: string, target: TicketStatus, reason?: string) => Promise<boolean>;
+  generatePlans: (manual?: boolean) => Promise<void>;
   reminders: ReminderItem[];
   stockAlerts: Sku[];
   stockBalance: Map<string, number>;
@@ -575,61 +385,16 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 }) => {
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
-  const tabId = useMemo(() => getTabId(accountName), [accountName]);
   const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
-  const pendingPrefix = useMemo(
-    () => (accountName ? `rixun-pending-sync:${accountName}:tab:` : ""),
-    [accountName]
-  );
-  const legacyPendingKey = useMemo(
-    () => (accountName ? `rixun-pending-sync:${accountName}` : ""),
-    [accountName]
-  );
-  const pendingKey = useMemo(
-    () => (accountName ? `${pendingPrefix}${tabId}` : ""),
-    [accountName, pendingPrefix, tabId]
-  );
-  const heartbeatPrefix = useMemo(
-    () => (accountName ? `rixun-tab-alive:${accountName}:` : ""),
-    [accountName]
-  );
-  const heartbeatKey = useMemo(
-    () => (accountName ? `${heartbeatPrefix}${tabId}` : ""),
-    [accountName, heartbeatPrefix, tabId]
-  );
-  const backupKey = useMemo(
-    () => (accountName ? `rixun-conflict-backup:${accountName}` : ""),
+  const offlineKey = useMemo(
+    () => (accountName ? `rixun-offline-work:${accountName}` : ""),
     [accountName]
   );
 
-  const initialPending = useMemo(() => {
-    if (!pendingKey) return null;
-    try {
-      const raw = localStorage.getItem(pendingKey);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as {
-        baseVersion?: number;
-        baseGeneration?: number;
-        pendingId?: string;
-        initialize?: boolean;
-        db?: OpsDatabase;
-      };
-      if (typeof parsed.baseVersion === "number" && parsed.db) {
-        return {
-          baseVersion: parsed.baseVersion,
-          baseGeneration: typeof parsed.baseGeneration === "number" ? parsed.baseGeneration : 1,
-          pendingId: typeof parsed.pendingId === "string" ? parsed.pendingId : "",
-          initialize: Boolean(parsed.initialize),
-          db: migrateLifecycle(parsed.db),
-        };
-      }
-    } catch {
-      // ignore corrupted pending queue
-    }
-    return null;
-  }, [pendingKey]);
-
-  const [db, setDb] = useState<OpsDatabase>(() => initialPending?.db || loadDatabase(storageKey));
+  const [rawDb, setRawDb] = useState<OpsDatabase>(() => loadDatabase(storageKey, accountName));
+  const [offlineWorkMap, setOfflineWorkMap] = useState<Record<string, OfflineWorkEntry>>(() =>
+    readOfflineWorkMap(offlineKey)
+  );
   const [tech, setTechState] = useState<string>(() => {
     try {
       return localStorage.getItem("rixun-tech") || "";
@@ -658,30 +423,19 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     typeof navigator !== "undefined" && !navigator.onLine ? "offline" : accountName ? "syncing" : "synced"
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
-  const [conflictBackups, setConflictBackups] = useState<ConflictBackupEntry[]>(() =>
-    readConflictBackupsFromStorage(backupKey)
-  );
-  const hasConflictBackup = conflictBackups.length > 0;
   const [modal, setModal] = useState<ModalState>({ type: "none" });
   const [toastMessage, setToastMessage] = useState<ToastMessage | null>(null);
   const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
 
-  const dbRef = useRef<OpsDatabase>(db);
-  const serverVersionRef = useRef<number>(initialPending?.baseVersion ?? 0);
-  const serverGenerationRef = useRef<number>(initialPending?.baseGeneration ?? 1);
-  const pendingBaseVersionRef = useRef<number | null>(initialPending?.baseVersion ?? null);
-  const pendingBaseGenerationRef = useRef<number | null>(initialPending?.baseGeneration ?? null);
-  const pendingIdRef = useRef<string>(initialPending?.pendingId ?? "");
-  const pendingInitializeRef = useRef<boolean>(initialPending?.initialize ?? false);
-  const serverUninitializedRef = useRef<boolean>(false);
-  const dirtySeqRef = useRef<number>(initialPending ? 1 : 0);
-  const inFlightRef = useRef<boolean>(false);
+  const serverRevisionRef = useRef<number>(0);
+  const hydratedRef = useRef<boolean>(false);
+  const bootstrapLockRef = useRef<boolean>(false);
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
   const toastTimerRef = useRef<number | undefined>(undefined);
-
+  const modalTypeRef = useRef(modal.type);
   useEffect(() => {
-    dbRef.current = db;
-  }, [db]);
+    modalTypeRef.current = modal.type;
+  }, [modal.type]);
 
   const showToast = useCallback(
     (text: string) => {
@@ -706,434 +460,40 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     }
   }, []);
 
+  const db = useMemo<OpsDatabase>(() => {
+    const entries = Object.values(offlineWorkMap);
+    if (entries.length === 0) return rawDb;
+    return {
+      ...rawDb,
+      tickets: rawDb.tickets.map((tk) => {
+        const queued = offlineWorkMap[tk.id];
+        if (!queued) return tk;
+        return {
+          ...tk,
+          notes: queued.notes,
+          photos: queued.photos,
+          results: queued.results,
+          offline: { alert: queued.alertFollowup },
+        };
+      }),
+    };
+  }, [rawDb, offlineWorkMap]);
+
   const applyRemoteDb = useCallback(
-    (remoteDb: OpsDatabase, version: number, generation = serverGenerationRef.current, updatedAt?: number) => {
+    (remoteDb: OpsDatabase, revision: number) => {
       const normalized = migrateLifecycle(remoteDb);
-      serverVersionRef.current = version;
-      serverGenerationRef.current = generation;
-      dbRef.current = normalized;
-      setDb(normalized);
+      serverRevisionRef.current = revision;
+      hydratedRef.current = true;
+      setRawDb(normalized);
+      setLastSyncedAt(Date.now());
       try {
         localStorage.setItem(storageKey, JSON.stringify(normalized));
       } catch {
-        // ignore quota errors on local mirror
+        // ignore quota errors on local read-only cache
       }
-      if (updatedAt) setLastSyncedAt(updatedAt * 1000);
-      else setLastSyncedAt(Date.now());
     },
     [storageKey]
   );
-
-  const persistPending = useCallback(
-    (
-      baseVersion: number | null,
-      baseGeneration: number | null,
-      snapshot: OpsDatabase,
-      expectedPendingId: string,
-      initialize = false
-    ) => {
-      if (!pendingKey) return;
-      try {
-        if (baseVersion === null) {
-          const existingRaw = localStorage.getItem(pendingKey);
-          if (existingRaw) {
-            try {
-              const existing = JSON.parse(existingRaw) as { pendingId?: string };
-              if (existing.pendingId && expectedPendingId && existing.pendingId !== expectedPendingId) {
-                return;
-              }
-            } catch {
-              // overwrite/remove unparseable queue entry
-            }
-            localStorage.removeItem(pendingKey);
-          }
-        } else {
-          localStorage.setItem(
-            pendingKey,
-            JSON.stringify({
-              tabId,
-              savedAt: Date.now(),
-              baseVersion,
-              baseGeneration: baseGeneration ?? serverGenerationRef.current,
-              pendingId: expectedPendingId,
-              initialize,
-              db: snapshot,
-            })
-          );
-        }
-      } catch {
-        // ignore storage quota failure when synced
-      }
-    },
-    [pendingKey, tabId]
-  );
-
-  const saveConflictBackupSnapshot = useCallback(
-    (reason: string, latestDb: OpsDatabase): boolean => {
-      if (!backupKey) return false;
-      try {
-        const current = readConflictBackupsFromStorage(backupKey);
-        const entry: ConflictBackupEntry = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          savedAt: Date.now(),
-          reason,
-          conflictedDb: latestDb,
-        };
-        const next = [...current, entry];
-        writeConflictBackupsToStorage(backupKey, next);
-        setConflictBackups(readConflictBackupsFromStorage(backupKey));
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    [backupKey]
-  );
-
-  const downloadConflictBackup = useCallback(
-    (targetId?: string) => {
-      if (!backupKey) return;
-      try {
-        const list = readConflictBackupsFromStorage(backupKey);
-        const payload = targetId ? list.find((item) => item.id === targetId) : list;
-        if (!payload || (Array.isArray(payload) && payload.length === 0)) {
-          showToast("当前没有待导出的冲突备份。");
-          setConflictBackups(list);
-          return;
-        }
-        const blob = new Blob([JSON.stringify(payload, null, 2)], {
-          type: "application/json;charset=utf-8",
-        });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `solar-ops-conflict-backup-${Date.now()}.json`;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-        showToast("已导出本地冲突备份 JSON，可用于核对或补录。");
-      } catch {
-        showToast("导出冲突备份失败，请检查浏览器权限。");
-      }
-    },
-    [backupKey, showToast]
-  );
-
-  const clearConflictBackup = useCallback(
-    (targetId?: string) => {
-      if (!backupKey) return;
-      try {
-        if (!targetId) {
-          localStorage.removeItem(backupKey);
-          setConflictBackups([]);
-        } else {
-          const next = readConflictBackupsFromStorage(backupKey).filter(
-            (item) => item.id !== targetId
-          );
-          writeConflictBackupsToStorage(backupKey, next);
-          setConflictBackups(next);
-        }
-      } catch {
-        // ignore
-      }
-      showToast(targetId ? "已删除该条冲突备份。" : "已清理全部本地冲突备份。");
-    },
-    [backupKey, showToast]
-  );
-
-  const recoverOrphanedPendingTabs = useCallback(async () => {
-    if (!accountName || !pendingPrefix || (typeof navigator !== "undefined" && !navigator.onLine)) return;
-    const runRecovery = async () => {
-      const candidates: {
-        storageKeyName: string;
-        savedAt: number;
-        baseVersion: number;
-        baseGeneration: number;
-        initialize: boolean;
-        db: OpsDatabase;
-      }[] = [];
-      const nowMs = Date.now();
-      try {
-        for (let i = 0; i < localStorage.length; i += 1) {
-          const keyName = localStorage.key(i);
-          if (!keyName) continue;
-          const isLegacy = Boolean(legacyPendingKey && keyName === legacyPendingKey);
-          const isTabKey = keyName.startsWith(pendingPrefix) && keyName !== pendingKey;
-          if (!isLegacy && !isTabKey) continue;
-          const raw = localStorage.getItem(keyName);
-          if (!raw) continue;
-          try {
-            const parsed = JSON.parse(raw) as {
-              tabId?: string;
-              savedAt?: number;
-              baseVersion?: number;
-              baseGeneration?: number;
-              initialize?: boolean;
-              db?: OpsDatabase;
-            };
-            if (typeof parsed.baseVersion !== "number" || !parsed.db) {
-              localStorage.removeItem(keyName);
-              continue;
-            }
-            if (isTabKey) {
-              const ownerTabId = parsed.tabId || keyName.slice(pendingPrefix.length);
-              const hbRaw = localStorage.getItem(`${heartbeatPrefix}${ownerTabId}`);
-              const hbTs = hbRaw ? Number(hbRaw) : 0;
-              if (hbTs && nowMs - hbTs <= 7000) {
-                continue;
-              }
-            }
-            candidates.push({
-              storageKeyName: keyName,
-              savedAt: typeof parsed.savedAt === "number" ? parsed.savedAt : 0,
-              baseVersion: parsed.baseVersion,
-              baseGeneration: typeof parsed.baseGeneration === "number" ? parsed.baseGeneration : 1,
-              initialize: Boolean(parsed.initialize),
-              db: migrateLifecycle(parsed.db),
-            });
-          } catch {
-            localStorage.removeItem(keyName);
-          }
-        }
-      } catch {
-        return;
-      }
-
-      candidates.sort((a, b) => a.savedAt - b.savedAt);
-      for (const item of candidates) {
-        const snapshot = structuredClone(item.db);
-        try {
-          await materializeInlinePhotos(snapshot, (oldUrl, newUrl, scope) => {
-            replaceDataUrlInDb(item.db, oldUrl, newUrl, scope);
-          });
-        } catch {
-          return;
-        }
-        try {
-          const res = await apiFetch("api/state", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              baseVersion: item.baseVersion,
-              baseGeneration: item.baseGeneration,
-              initialize: item.initialize,
-              db: snapshot,
-            }),
-          });
-          if (res.ok) {
-            const payload = (await res.json()) as {
-              version: number;
-              generation?: number;
-              updatedAt: number;
-            };
-            localStorage.removeItem(item.storageKeyName);
-            if (pendingBaseVersionRef.current === null && !inFlightRef.current) {
-              applyRemoteDb(
-                snapshot,
-                payload.version,
-                typeof payload.generation === "number" ? payload.generation : serverGenerationRef.current,
-                payload.updatedAt
-              );
-              serverUninitializedRef.current = false;
-            }
-            continue;
-          }
-          if (res.status === 409 || res.status === 400 || res.status === 422 || res.status === 413) {
-            const errBody = await res.json().catch(() => ({} as { error?: string }));
-            const saved = saveConflictBackupSnapshot(
-              errBody.error || `orphan_http_${res.status}`,
-              snapshot
-            );
-            if (!saved) {
-              setSyncStatus("error");
-              showToast("浏览器存储空间不足，无法写入冲突备份；已保留原始离线待传记录，请清理空间后重试。");
-              return;
-            }
-            localStorage.removeItem(item.storageKeyName);
-            showToast("检测到已关闭标签页的未同步离线修改，已保存至冲突备份。");
-            continue;
-          }
-          return;
-        } catch {
-          return;
-        }
-      }
-    };
-
-    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-    if (locks?.request) {
-      await locks.request(`solar-ops-recover:${accountName}`, async () => {
-        await runRecovery();
-      });
-    } else {
-      await runRecovery();
-    }
-  }, [
-    accountName,
-    applyRemoteDb,
-    heartbeatPrefix,
-    legacyPendingKey,
-    pendingKey,
-    pendingPrefix,
-    saveConflictBackupSnapshot,
-    showToast,
-  ]);
-
-  const flushPendingSync = useCallback(async () => {
-    if (!accountName || inFlightRef.current || pendingBaseVersionRef.current === null) return;
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
-      setSyncStatus("offline");
-      return;
-    }
-    inFlightRef.current = true;
-    setSyncStatus("syncing");
-    try {
-      while (pendingBaseVersionRef.current !== null) {
-        if (typeof navigator !== "undefined" && !navigator.onLine) {
-          setSyncStatus("offline");
-          return;
-        }
-        const sentBaseVersion = pendingBaseVersionRef.current;
-        const sentBaseGeneration = pendingBaseGenerationRef.current ?? serverGenerationRef.current;
-        const sentPendingId = pendingIdRef.current;
-        const sentInitialize = pendingInitializeRef.current;
-        const sentSeq = dirtySeqRef.current;
-        const snapshot = structuredClone(dbRef.current);
-
-        try {
-          const uploadedAny = await materializeInlinePhotos(snapshot, (oldUrl, newUrl, scope) => {
-            const latest = structuredClone(dbRef.current);
-            replaceDataUrlInDb(latest, oldUrl, newUrl, scope);
-            dbRef.current = latest;
-            setDb(latest);
-            try {
-              localStorage.setItem(storageKey, JSON.stringify(latest));
-            } catch {
-              // ignore storage quota warning
-            }
-          });
-          if (uploadedAny) {
-            persistPending(sentBaseVersion, sentBaseGeneration, dbRef.current, sentPendingId, sentInitialize);
-          }
-        } catch {
-          setSyncStatus("offline");
-          return;
-        }
-
-        const res = await apiFetch("api/state", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            baseVersion: sentBaseVersion,
-            baseGeneration: sentBaseGeneration,
-            initialize: sentInitialize,
-            db: snapshot,
-          }),
-        });
-
-        if (res.ok) {
-          const payload = (await res.json()) as {
-            version: number;
-            generation?: number;
-            updatedAt: number;
-          };
-          serverVersionRef.current = payload.version;
-          if (typeof payload.generation === "number") {
-            serverGenerationRef.current = payload.generation;
-          }
-          pendingInitializeRef.current = false;
-          serverUninitializedRef.current = false;
-          setLastSyncedAt((payload.updatedAt || Math.floor(Date.now() / 1000)) * 1000);
-          if (dirtySeqRef.current === sentSeq) {
-            pendingBaseVersionRef.current = null;
-            pendingBaseGenerationRef.current = null;
-            pendingIdRef.current = "";
-            persistPending(null, null, snapshot, sentPendingId, false);
-            setSyncStatus("synced");
-            return;
-          }
-          pendingBaseVersionRef.current = payload.version;
-          pendingBaseGenerationRef.current = serverGenerationRef.current;
-          persistPending(
-            payload.version,
-            serverGenerationRef.current,
-            dbRef.current,
-            sentPendingId,
-            false
-          );
-          continue;
-        }
-
-        if (res.status === 400 || res.status === 413 || res.status === 422) {
-          const errBody = (await res.json().catch(() => ({}))) as {
-            error?: string;
-            message?: string;
-          };
-          setSyncStatus("error");
-          showToast(errBody.message || "提交校验未通过，未丢弃当前修改，请核对后重试。");
-          return;
-        }
-
-        if (res.status === 409) {
-          const conflict = (await res.json()) as {
-            error?: string;
-            version: number;
-            generation?: number;
-            initialized?: boolean;
-            updatedAt?: number;
-            db?: OpsDatabase | null;
-          };
-          const latestLocalDb = structuredClone(dbRef.current);
-          const saved = saveConflictBackupSnapshot(conflict.error || "conflict", latestLocalDb);
-          if (!saved) {
-            setSyncStatus("error");
-            showToast("浏览器存储空间不足，无法保存冲突备份；已保留当前页面修改，请清理空间后再同步。");
-            return;
-          }
-          pendingBaseVersionRef.current = null;
-          pendingBaseGenerationRef.current = null;
-          pendingInitializeRef.current = false;
-          pendingIdRef.current = "";
-          persistPending(null, null, latestLocalDb, sentPendingId, false);
-          const nextGen =
-            typeof conflict.generation === "number" ? conflict.generation : serverGenerationRef.current;
-          if (conflict.db) {
-            serverUninitializedRef.current = false;
-            applyRemoteDb(conflict.db, conflict.version, nextGen, conflict.updatedAt);
-          } else if (conflict.error === "workspace_reset" || conflict.initialized === false) {
-            serverUninitializedRef.current = true;
-            applyRemoteDb(emptyDatabase(), conflict.version, nextGen, conflict.updatedAt);
-          } else {
-            serverGenerationRef.current = nextGen;
-            if (typeof conflict.version === "number") {
-              serverVersionRef.current = conflict.version;
-            }
-          }
-          setSyncStatus("conflict");
-          showToast(
-            conflict.error === "workspace_reset"
-              ? "工作区已被重置，未同步更改已保存至本地冲突备份。"
-              : "其他设备已更新数据，已保留本地冲突备份并同步最新版本。"
-          );
-          return;
-        }
-
-        setSyncStatus("offline");
-        return;
-      }
-    } catch {
-      setSyncStatus("offline");
-    } finally {
-      inFlightRef.current = false;
-    }
-  }, [accountName, applyRemoteDb, persistPending, saveConflictBackupSnapshot, showToast, storageKey]);
-
-  const hydratedRef = useRef(false);
-  const modalTypeRef = useRef(modal.type);
-  useEffect(() => {
-    modalTypeRef.current = modal.type;
-  }, [modal.type]);
 
   const reloadStaff = useCallback(async () => {
     if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
@@ -1167,22 +527,13 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const refreshFromServer = useCallback(
     async (silent = false) => {
       if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
-      if (pendingBaseVersionRef.current !== null) {
-        await flushPendingSync();
-        if (pendingBaseVersionRef.current !== null) return;
-      }
-      const reqSeq = dirtySeqRef.current;
+      const reqRev = serverRevisionRef.current;
       try {
         if (silent && hydratedRef.current) {
           const verRes = await apiFetch("api/state/version");
           if (!verRes.ok) return;
-          const verInfo = (await verRes.json()) as {
-            initialized: boolean;
-            version: number;
-            generation?: number;
-          };
-          const verGen = typeof verInfo.generation === "number" ? verInfo.generation : 1;
-          if (verInfo.version === serverVersionRef.current && verGen === serverGenerationRef.current) {
+          const verInfo = (await verRes.json()) as { initialized: boolean; revision: number };
+          if (verInfo.initialized && verInfo.revision === serverRevisionRef.current) {
             return;
           }
         }
@@ -1190,60 +541,150 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         if (!res.ok) return;
         const data = (await res.json()) as {
           initialized: boolean;
-          version: number;
-          generation?: number;
-          updatedAt?: number;
+          revision: number;
           db?: OpsDatabase | null;
         };
-        if (dirtySeqRef.current !== reqSeq || pendingBaseVersionRef.current !== null || inFlightRef.current) {
-          return;
-        }
-        const dataGen = typeof data.generation === "number" ? data.generation : 1;
-        if (
-          dataGen < serverGenerationRef.current ||
-          (dataGen === serverGenerationRef.current &&
-            hydratedRef.current &&
-            data.version < serverVersionRef.current)
-        ) {
+        if (hydratedRef.current && data.revision < Math.max(reqRev, serverRevisionRef.current)) {
           return;
         }
         if (!data.initialized) {
-          serverUninitializedRef.current = true;
-          const isFirstEverBoot = data.version === 0 && dataGen === 1;
-          if (isFirstEverBoot) {
-            const initial = seedData();
-            const newPendingId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-            serverVersionRef.current = data.version;
-            serverGenerationRef.current = dataGen;
-            dbRef.current = initial;
-            setDb(initial);
-            hydratedRef.current = true;
-            dirtySeqRef.current += 1;
-            pendingBaseVersionRef.current = data.version;
-            pendingBaseGenerationRef.current = dataGen;
-            pendingIdRef.current = newPendingId;
-            pendingInitializeRef.current = true;
-            persistPending(data.version, dataGen, initial, newPendingId, true);
-            await flushPendingSync();
-          } else {
-            applyRemoteDb(emptyDatabase(), data.version, dataGen, data.updatedAt);
-            hydratedRef.current = true;
-            setSyncStatus("synced");
-            if (!silent) showToast("当前工作区已重置为空白状态。");
+          if (data.revision === 0 && !bootstrapLockRef.current) {
+            bootstrapLockRef.current = true;
+            try {
+              const bootRes = await apiFetch("api/state/bootstrap", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ db: seedData() }),
+              });
+              if (bootRes.ok) {
+                const againRes = await apiFetch("api/state");
+                if (againRes.ok) {
+                  const againData = (await againRes.json()) as {
+                    initialized: boolean;
+                    revision: number;
+                    db?: OpsDatabase | null;
+                  };
+                  if (againData.db) {
+                    applyRemoteDb(againData.db, againData.revision);
+                    setSyncStatus("synced");
+                    return;
+                  }
+                }
+              }
+            } finally {
+              bootstrapLockRef.current = false;
+            }
           }
-        } else if (data.db) {
-          serverUninitializedRef.current = false;
-          applyRemoteDb(data.db, data.version, dataGen, data.updatedAt);
-          hydratedRef.current = true;
+          applyRemoteDb(emptyDatabase(), data.revision);
           setSyncStatus("synced");
-          if (!silent) showToast("已同步云端最新数据");
+          if (!silent) showToast("当前工作区尚未录入业务数据。");
+          return;
+        }
+        if (data.db) {
+          applyRemoteDb(data.db, data.revision);
+          setSyncStatus("synced");
+          if (!silent) showToast("已同步服务端最新数据");
         }
       } catch {
+        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
         if (!silent) showToast("同步失败，请检查网络连接。");
       }
     },
-    [accountName, applyRemoteDb, flushPendingSync, persistPending, showToast]
+    [accountName, applyRemoteDb, showToast]
   );
+
+  const apiMutate = useCallback(
+    async <T = Record<string, unknown>>(
+      path: string,
+      method: "POST" | "PATCH" | "PUT" | "DELETE",
+      body?: unknown
+    ): Promise<T> => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        throw new Error("当前处于离线状态，请联网后再执行此操作。");
+      }
+      setSyncStatus("syncing");
+      try {
+        const res = await apiFetch(path, {
+          method,
+          headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const payload = (await res.json().catch(() => ({}))) as {
+          message?: string;
+          error?: string;
+        } & T;
+        if (!res.ok) {
+          setSyncStatus("error");
+          throw new Error(payload.message || payload.error || "操作失败，请稍后重试。");
+        }
+        await refreshFromServer(true);
+        setSyncStatus("synced");
+        return payload;
+      } catch (err) {
+        setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+        throw err;
+      }
+    },
+    [refreshFromServer]
+  );
+
+  const queueOfflineWork = useCallback(
+    (entry: Omit<OfflineWorkEntry, "savedAt">) => {
+      if (!offlineKey) return;
+      const next = {
+        ...readOfflineWorkMap(offlineKey),
+        [entry.ticketId]: { ...entry, savedAt: Date.now() },
+      };
+      writeOfflineWorkMap(offlineKey, next);
+      setOfflineWorkMap(next);
+    },
+    [offlineKey]
+  );
+
+  const resumeOfflineWork = useCallback(async () => {
+    if (!accountName || !offlineKey || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    const currentMap = readOfflineWorkMap(offlineKey);
+    const ids = Object.keys(currentMap);
+    if (ids.length === 0) return;
+    let syncedCount = 0;
+    const workingMap = { ...currentMap };
+    for (const id of ids) {
+      const item = workingMap[id];
+      if (!item) continue;
+      try {
+        const uploadedPhotos: string[] = [];
+        for (const p of item.photos) {
+          if (p.trim().toLowerCase().startsWith("data:image/")) {
+            uploadedPhotos.push(await uploadDataUrlPhoto(p, "field"));
+          } else {
+            uploadedPhotos.push(p);
+          }
+        }
+        const res = await apiFetch(`api/tickets/${encodeURIComponent(id)}/work`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            notes: item.notes,
+            photos: uploadedPhotos,
+            results: item.results,
+            alertFollowup: item.alertFollowup,
+          }),
+        });
+        if (res.ok || res.status === 409) {
+          delete workingMap[id];
+          writeOfflineWorkMap(offlineKey, workingMap);
+          setOfflineWorkMap({ ...workingMap });
+          if (res.ok) syncedCount += 1;
+        }
+      } catch {
+        // Keep queued entry for next online attempt
+      }
+    }
+    if (syncedCount > 0) {
+      await refreshFromServer(true);
+      showToast(t("已恢复 {0} 张工单的离线记录。", syncedCount));
+    }
+  }, [accountName, offlineKey, refreshFromServer, showToast, t]);
 
   const resetWorkspace = useCallback(
     async (mode: "blank" | "uninitialized" = "blank") => {
@@ -1257,124 +698,52 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.message || "重置工作区失败。");
       }
-      const payload = (await res.json()) as { version: number; generation: number };
-      const oldPendingId = pendingIdRef.current;
-      pendingBaseVersionRef.current = null;
-      pendingBaseGenerationRef.current = null;
-      pendingInitializeRef.current = false;
-      serverUninitializedRef.current = mode === "uninitialized";
-      pendingIdRef.current = "";
-      dirtySeqRef.current += 1;
-      persistPending(null, null, dbRef.current, oldPendingId, false);
-      applyRemoteDb(emptyDatabase(), payload.version, payload.generation);
-      hydratedRef.current = true;
-      setSyncStatus("synced");
+      if (offlineKey) {
+        writeOfflineWorkMap(offlineKey, {});
+        setOfflineWorkMap({});
+      }
+      serverRevisionRef.current = 0;
+      await refreshFromServer(true);
       showToast(mode === "blank" ? "已重置为空白生产工作区。" : "工作区已清空为未初始化状态。");
     },
-    [accountName, applyRemoteDb, persistPending, showToast]
-  );
-
-  const saveChange = useCallback(
-    <T,>(mutator: (draft: OpsDatabase) => T): T => {
-      const base = structuredClone(dbRef.current);
-      const result = mutator(base);
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(base));
-      } catch {
-        if (!accountName) {
-          throw new Error("浏览器存储空间不足或写入受限。请减少照片数量后重试。");
-        }
-      }
-      dirtySeqRef.current += 1;
-      if (pendingBaseVersionRef.current === null) {
-        pendingBaseVersionRef.current = serverVersionRef.current;
-        pendingBaseGenerationRef.current = serverGenerationRef.current;
-        pendingInitializeRef.current = serverUninitializedRef.current;
-        pendingIdRef.current = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      }
-      dbRef.current = base;
-      setDb(base);
-      if (accountName) {
-        persistPending(
-          pendingBaseVersionRef.current,
-          pendingBaseGenerationRef.current,
-          base,
-          pendingIdRef.current,
-          pendingInitializeRef.current
-        );
-        void flushPendingSync();
-      }
-      return result;
-    },
-    [accountName, flushPendingSync, persistPending, storageKey]
+    [accountName, offlineKey, refreshFromServer, showToast]
   );
 
   const transitionTicket = useCallback(
-    (ticketId: string, target: TicketStatus, reason = "") => {
-      saveChange((next) => {
-        const ticket = next.tickets.find((item) => item.id === ticketId);
-        if (!ticket || ticket.offline) {
-          throw new Error("该工单已有本机待恢复记录。");
-        }
-        const allowed: Partial<Record<TicketStatus, TicketStatus[]>> = {
-          assigned: ["working"],
-          review: ["done"],
-          paused: ["new", "assigned", "working"],
-        };
-        if (!reason && !allowed[ticket.status]?.includes(target)) {
-          throw new Error("当前工单状态已变化，请刷新后重试。");
-        }
-        applyTicketStatus(next, ticket, target, reason);
-      });
-      showToast("工单状态已更新");
+    async (ticketId: string, target: TicketStatus, reason = ""): Promise<boolean> => {
+      try {
+        await apiMutate(`api/tickets/${encodeURIComponent(ticketId)}/transition`, "POST", {
+          target,
+          reason,
+        });
+        showToast("工单状态已更新");
+        return true;
+      } catch (err) {
+        showToast((err as Error).message);
+        return false;
+      }
     },
-    [saveChange, showToast]
+    [apiMutate, showToast]
   );
 
   const generatePlans = useCallback(
-    (manual = true) => {
-      const current = dbRef.current;
-      const candidates = current.plans.filter(
-        (plan) =>
-          plan.active &&
-          plan.date <= d(14) &&
-          current.sites.find((s) => s.id === plan.siteId)?.state === "在管" &&
-          !current.tickets.some((ticket) => ticket.planId === plan.id && ticket.occurrence === plan.date)
-      );
-      if (!candidates.length) {
-        if (manual) showToast("本轮暂无新工单。同一计划与应做日期只生成一次。");
+    async (manual = true) => {
+      if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        if (manual) showToast("当前处于离线状态，无法运行调度。");
         return;
       }
-      saveChange((next) => {
-        for (const plan of candidates) {
-          const template = next.templates.find((item) => item.id === plan.template);
-          const ticket: Ticket = {
-            id: nextId(next.tickets, "WO-", 1048),
-            siteId: plan.siteId,
-            title: plan.name,
-            type: template?.type || "定期巡检",
-            priority: "普通",
-            status: plan.owner ? "assigned" : "new",
-            owner: plan.owner,
-            due: plan.date,
-            source: "巡检计划",
-            checks: template?.items || [...defaultChecks],
-            description: `由${plan.mode}计划生成，请按清单记录现场结果。`,
-            created: today,
-            review: false,
-            log: [],
-            notes: "",
-            completed: "",
-            planId: plan.id,
-            occurrence: plan.date,
-          };
-          appendLog(ticket, `建立工单 · ${ticket.source}`);
-          next.tickets.unshift(ticket);
+      try {
+        const res = await apiMutate<{ created: number }>("api/plans/generate", "POST", {});
+        if (res.created > 0) {
+          showToast(t("已生成 {0} 张巡检工单", res.created));
+        } else if (manual) {
+          showToast("本轮暂无新工单。同一计划与应做日期只生成一次。");
         }
-      });
-      if (manual) showToast(t("已生成 {0} 张巡检工单", candidates.length));
+      } catch (err) {
+        if (manual) showToast((err as Error).message);
+      }
     },
-    [saveChange, showToast, t]
+    [accountName, apiMutate, showToast, t]
   );
 
   const draftKey = useCallback(
@@ -1452,84 +821,11 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [accountName, lang]
   );
 
-  // Tab heartbeat + cross-tab localStorage changes
-  useEffect(() => {
-    if (!heartbeatKey) return;
-    const beat = () => {
-      try {
-        localStorage.setItem(heartbeatKey, String(Date.now()));
-      } catch {
-        // ignore quota errors on heartbeat
-      }
-    };
-    const clearBeat = () => {
-      try {
-        localStorage.removeItem(heartbeatKey);
-      } catch {
-        // ignore
-      }
-    };
-    beat();
-    const hbTimer = window.setInterval(beat, 3000);
-    window.addEventListener("pagehide", clearBeat);
-    window.addEventListener("beforeunload", clearBeat);
-    return () => {
-      window.clearInterval(hbTimer);
-      window.removeEventListener("pagehide", clearBeat);
-      window.removeEventListener("beforeunload", clearBeat);
-    };
-  }, [heartbeatKey]);
-
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === backupKey) {
-        setConflictBackups(readConflictBackupsFromStorage(backupKey));
-        return;
-      }
-      if (event.key !== storageKey || !event.newValue || pendingBaseVersionRef.current !== null) return;
-      try {
-        const nextDb = migrateLifecycle(JSON.parse(event.newValue) as OpsDatabase);
-        dbRef.current = nextDb;
-        setDb(nextDb);
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [backupKey, storageKey]);
-
-  // Resume offline records when online
-  const resumeOffline = useCallback(() => {
-    if (!navigator.onLine) return;
-    const queued = dbRef.current.tickets.filter((ticket) => ticket.offline && ticket.status === "working");
-    if (!queued.length) return;
-    try {
-      saveChange((next) => {
-        for (const ticket of next.tickets.filter((item) => item.offline && item.status === "working")) {
-          if (ticket.offline?.alert) ticket.followupNeeded = true;
-          delete ticket.offline;
-          applyTicketStatus(
-            next,
-            ticket,
-            ticket.review ? "review" : "done",
-            "网络恢复，已恢复演示提交"
-          );
-        }
-      });
-      showToast(t("已恢复 {0} 张工单的离线记录。", queued.length));
-    } catch (err) {
-      showToast((err as Error).message);
-    }
-  }, [saveChange, showToast, t]);
-
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
       void (async () => {
-        await flushPendingSync();
-        await recoverOrphanedPendingTabs();
-        resumeOffline();
+        await resumeOfflineWork();
         await refreshFromServer(true);
         await reloadStaff();
       })();
@@ -1544,26 +840,10 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
-  }, [flushPendingSync, recoverOrphanedPendingTabs, refreshFromServer, reloadStaff, resumeOffline]);
+  }, [refreshFromServer, reloadStaff, resumeOfflineWork]);
 
-  // Initial server hydration + plan initialization + periodic background sync across devices
-  const initOnceRef = useRef(false);
   useEffect(() => {
-    if (!accountName) {
-      if (!initOnceRef.current) {
-        initOnceRef.current = true;
-        try {
-          generatePlans(false);
-        } catch {
-          // ignore
-        }
-        if (dbRef.current.tickets.some((ticket) => ticket.offline) && navigator.onLine) {
-          resumeOffline();
-        }
-      }
-      return;
-    }
-
+    if (!accountName) return;
     let cancelled = false;
     (async () => {
       try {
@@ -1581,24 +861,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         // ignore
       }
       if (!cancelled) await reloadStaff();
-      if (!cancelled && pendingBaseVersionRef.current !== null) {
-        await flushPendingSync();
-      }
-      if (!cancelled) await recoverOrphanedPendingTabs();
-      if (!cancelled) {
-        await refreshFromServer(true);
-      }
-      if (!cancelled && (hydratedRef.current || pendingBaseVersionRef.current !== null) && !initOnceRef.current) {
-        initOnceRef.current = true;
-        try {
-          generatePlans(false);
-        } catch {
-          // ignore
-        }
-        if (dbRef.current.tickets.some((ticket) => ticket.offline) && navigator.onLine) {
-          resumeOffline();
-        }
-      }
+      if (!cancelled) await refreshFromServer(true);
+      if (!cancelled) await resumeOfflineWork();
     })();
 
     const onFocus = () => {
@@ -1618,9 +882,8 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [accountName, generatePlans, recoverOrphanedPendingTabs, refreshFromServer, reloadStaff, resumeOffline]);
+  }, [accountName, refreshFromServer, reloadStaff, resumeOfflineWork]);
 
-  // Global Cmd+K / Ctrl+K shortcut
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -1747,10 +1010,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     [canonicalPersonId]
   );
 
-  const assignablePeople = useMemo(
-    () => staffDirectory.map((item) => item.id),
-    [staffDirectory]
-  );
+  const assignablePeople = useMemo(() => staffDirectory.map((item) => item.id), [staffDirectory]);
 
   const availableTeams = useMemo(() => {
     const set = new Set<string>(buildTeams);
@@ -1780,9 +1040,11 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   }, [tech, assignablePeople]);
 
   const siteMap = useMemo(() => new Map(db.sites.map((s) => [s.id, s])), [db.sites]);
-  const reminders = useMemo(() => computeReminders(db), [db]);
+  const todayStr = d(0);
+  const reminders = useMemo(() => computeReminders(db, todayStr), [db, todayStr]);
   const stockBalance = useMemo(() => computeStockBalance(db), [db]);
   const stockAlerts = useMemo(() => computeStockAlerts(db), [db]);
+  const offlinePendingCount = Object.keys(offlineWorkMap).length;
 
   const value = useMemo<OpsContextValue>(
     () => ({
@@ -1798,12 +1060,11 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       reloadStaff,
       syncStatus,
       lastSyncedAt,
-      conflictBackups,
-      hasConflictBackup,
-      downloadConflictBackup,
-      clearConflictBackup,
+      offlinePendingCount,
       refreshFromServer,
       resetWorkspace,
+      apiMutate,
+      queueOfflineWork,
       tech: tech || assignablePeople[0] || currentUser?.username || "",
       setTech,
       online,
@@ -1812,7 +1073,6 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       closeModal,
       toastMessage,
       showToast,
-      saveChange,
       getSite: (id) => (id ? siteMap.get(id) : undefined),
       getTicket: (id) => (id ? db.tickets.find((item) => item.id === id) : undefined),
       getPlan: (id) => (id ? db.plans.find((item) => item.id === id) : undefined),
@@ -1843,12 +1103,11 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       reloadStaff,
       syncStatus,
       lastSyncedAt,
-      conflictBackups,
-      hasConflictBackup,
-      downloadConflictBackup,
-      clearConflictBackup,
+      offlinePendingCount,
       refreshFromServer,
       resetWorkspace,
+      apiMutate,
+      queueOfflineWork,
       tech,
       setTech,
       online,
@@ -1856,7 +1115,6 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       closeModal,
       toastMessage,
       showToast,
-      saveChange,
       siteMap,
       getDraft,
       writeDraft,

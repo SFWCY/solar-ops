@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { Download, LocateFixed } from "lucide-react";
-import { d, siteTypes, today } from "@/data/seed";
+import { d, siteTypes, today, validDate } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { downloadSiteTemplate, parseSiteImportFile } from "@/lib/excel";
 import { useRouter } from "@/router/hash-router";
-import { nextId, useOps, useStaffOptions } from "@/store/ops-store";
-import type { Site, SiteState } from "@/types/ops";
+import { useOps, useStaffOptions } from "@/store/ops-store";
+import type { SiteState } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { SiteCombobox } from "@/components/ui/Combobox";
@@ -14,7 +14,7 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SiteFormModal: React.FC = () => {
-  const { modal, closeModal, getSite, canonicalPersonId, saveChange, showToast } = useOps();
+  const { modal, closeModal, getSite, canonicalPersonId, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
@@ -35,6 +35,7 @@ export const SiteFormModal: React.FC = () => {
   const [lng, setLng] = useState("");
   const [lat, setLat] = useState("");
   const [access, setAccess] = useState("");
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -71,8 +72,9 @@ export const SiteFormModal: React.FC = () => {
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError("");
     if (Boolean(lat.trim()) !== Boolean(lng.trim())) {
       setError(t("经纬度需要同时填写。"));
@@ -82,50 +84,35 @@ export const SiteFormModal: React.FC = () => {
       setError(t("请填写站点名称和区域。"));
       return;
     }
+    setSaving(true);
     try {
-      const saved = saveChange((next) => {
-        const record: Site = site
-          ? next.sites.find((item) => item.id === site.id)!
-          : {
-              id: nextId(next.sites, "PV-", 0, 4),
-              name: "",
-              region: "",
-              type: siteTypes[0],
-              capacity: 0,
-              lat: null,
-              lng: null,
-              owner: "",
-              access: "",
-              state: "在管",
-              date: "",
-              contact: "",
-              phone: "",
-              address: "",
-              equipment: [],
-            };
-        Object.assign(record, {
-          name: name.trim(),
-          region: region.trim(),
-          type,
-          capacity: Number(capacity),
-          owner,
-          state,
-          date,
-          contact: contact.trim(),
-          phone: phone.trim(),
-          address: address.trim(),
-          lat: lat.trim() ? Number(lat) : null,
-          lng: lng.trim() ? Number(lng) : null,
-          access: access.trim(),
-        });
-        if (!site) next.sites.unshift(record);
-        return record;
-      });
+      const payload = {
+        name: name.trim(),
+        region: region.trim(),
+        type,
+        capacity: Number(capacity),
+        owner,
+        state,
+        date,
+        contact: contact.trim(),
+        phone: phone.trim(),
+        address: address.trim(),
+        lat: lat.trim() ? Number(lat) : null,
+        lng: lng.trim() ? Number(lng) : null,
+        access: access.trim(),
+      };
+      const saved = await apiMutate<{ id: string }>(
+        site ? `api/sites/${encodeURIComponent(site.id)}` : "api/sites",
+        site ? "PATCH" : "POST",
+        payload
+      );
       closeModal();
       showToast("站点档案已保存");
       navigate("site", { id: saved.id });
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -239,7 +226,7 @@ export const SiteFormModal: React.FC = () => {
 };
 
 export const SiteImportModal: React.FC = () => {
-  const { db, modal, closeModal, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, apiMutate, showToast } = useOps();
   const { t, fmt } = useI18n();
   const open = modal.type === "site-import";
 
@@ -262,24 +249,7 @@ export const SiteImportModal: React.FC = () => {
     setBusy(true);
     try {
       const entries = await parseSiteImportFile(file, mode, db, t);
-      saveChange((next) => {
-        if (mode === "add") {
-          next.sites.unshift(...(entries as Site[]));
-        } else {
-          const siteMap = new Map(next.sites.map((item) => [item.id, item]));
-          for (const entry of entries as { id: string; owner: string; cycle: number | null }[]) {
-            const target = siteMap.get(entry.id);
-            if (target && entry.owner) target.owner = entry.owner;
-            if (entry.cycle) {
-              next.plans
-                .filter((p) => p.siteId === entry.id && p.active)
-                .forEach((p) => {
-                  p.cycle = entry.cycle!;
-                });
-            }
-          }
-        }
-      });
+      await apiMutate("api/sites/import", "POST", { mode, entries });
       closeModal();
       showToast(t("已处理 {0} 条站点档案", fmt(entries.length)));
     } catch (err) {
@@ -344,7 +314,7 @@ export const SiteImportModal: React.FC = () => {
 };
 
 export const EquipmentModal: React.FC = () => {
-  const { db, modal, closeModal, getSite, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getSite, apiMutate, showToast } = useOps();
   const { t } = useI18n();
 
   const open = modal.type === "equipment";
@@ -377,11 +347,19 @@ export const EquipmentModal: React.FC = () => {
 
   const siteTickets = db.tickets.filter((item) => item.siteId === site.id);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     if (!model.trim() || !serial.trim()) {
       setError(t("请输入设备型号和序列号。"));
+      return;
+    }
+    if (warranty && !validDate(warranty)) {
+      setError(t("质保到期日期格式无效。"));
+      return;
+    }
+    if (replacement && (!validDate(date) || date > today)) {
+      setError(t("更换日期不能晚于今天。"));
       return;
     }
     if (replacement && serial.trim() === device?.serial) {
@@ -402,23 +380,21 @@ export const EquipmentModal: React.FC = () => {
     }
 
     try {
-      saveChange((next) => {
-        const target = next.sites.find((item) => item.id === site.id)!;
-        const record = { model: model.trim(), serial: serial.trim(), warranty };
-        if (replacement && device) {
-          next.replacements.unshift({
-            ...record,
-            id: nextId(next.replacements, "RP-"),
-            siteId: site.id,
-            oldSerial: device.serial,
-            notes: notes.trim(),
-            date,
-            ticketId,
-          });
-        }
-        if (device) target.equipment[index] = record;
-        else target.equipment.push(record);
-      });
+      const payload = {
+        model: model.trim(),
+        serial: serial.trim(),
+        warranty,
+        ...(replacement ? { replacement: true, notes: notes.trim(), date, ticketId } : {}),
+      };
+      if (device && typeof index === "number") {
+        await apiMutate(
+          `api/sites/${encodeURIComponent(site.id)}/equipment/${index}`,
+          "PATCH",
+          payload
+        );
+      } else {
+        await apiMutate(`api/sites/${encodeURIComponent(site.id)}/equipment`, "POST", payload);
+      }
       closeModal();
       showToast(replacement ? "设备更换已归档" : "设备档案已保存");
     } catch (err) {
@@ -483,7 +459,7 @@ export const EquipmentModal: React.FC = () => {
 };
 
 export const PartModal: React.FC = () => {
-  const { db, modal, closeModal, getSite, getTicket, tech, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getSite, getTicket, tech, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const open = modal.type === "part";
@@ -513,7 +489,7 @@ export const PartModal: React.FC = () => {
 
   const siteTickets = db.tickets.filter((item) => item.siteId === siteId);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const site = getSite(siteId);
@@ -530,18 +506,15 @@ export const PartModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        next.parts.unshift({
-          id: nextId(next.parts, "PT-"),
-          siteId: site.id,
-          ticketId,
-          name: name.trim(),
-          amount: Number(amount),
-          unit: unit.trim(),
-          date,
-          actor,
-          notes: notes.trim(),
-        });
+      await apiMutate("api/parts", "POST", {
+        siteId: site.id,
+        ticketId,
+        name: name.trim(),
+        amount: Number(amount),
+        unit: unit.trim(),
+        date,
+        actor,
+        notes: notes.trim(),
       });
       closeModal();
       showToast("备件消耗已保存");
@@ -624,7 +597,7 @@ export const PartModal: React.FC = () => {
 };
 
 export const PlanModal: React.FC = () => {
-  const { db, modal, closeModal, getPlan, getSite, canonicalPersonId, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getPlan, getSite, canonicalPersonId, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const open = modal.type === "plan";
@@ -653,7 +626,7 @@ export const PlanModal: React.FC = () => {
     setError("");
   }, [open, plan, db.templates]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const site = getSite(siteId);
@@ -679,32 +652,21 @@ export const PlanModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const record = plan
-          ? next.plans.find((item) => item.id === plan.id)!
-          : {
-              id: nextId(next.plans, "PL-"),
-              siteId: site.id,
-              name: "",
-              cycle: 90,
-              mode: "固定周期",
-              date,
-              owner: "",
-              template,
-              active: true,
-            };
-        Object.assign(record, {
-          name: name.trim(),
-          siteId: site.id,
-          template,
-          mode,
-          cycle: Number(cycle),
-          date,
-          owner,
-          active,
-        });
-        if (!plan) next.plans.unshift(record);
-      });
+      const payload = {
+        name: name.trim(),
+        siteId: site.id,
+        template,
+        mode,
+        cycle: Number(cycle),
+        date,
+        owner,
+        active,
+      };
+      if (plan) {
+        await apiMutate(`api/plans/${encodeURIComponent(plan.id)}`, "PATCH", payload);
+      } else {
+        await apiMutate("api/plans", "POST", payload);
+      }
       closeModal();
       showToast("巡检计划已保存");
     } catch (err) {
@@ -787,7 +749,7 @@ export const PlanModal: React.FC = () => {
 };
 
 export const TemplateModal: React.FC = () => {
-  const { db, modal, closeModal, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, apiMutate, showToast } = useOps();
   const { t } = useI18n();
   const open = modal.type === "template";
   const template = open && modal.templateId ? db.templates.find((tp) => tp.id === modal.templateId) : undefined;
@@ -805,7 +767,7 @@ export const TemplateModal: React.FC = () => {
     setError("");
   }, [open, template]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const items = itemsText
@@ -817,13 +779,12 @@ export const TemplateModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const record = template
-          ? next.templates.find((item) => item.id === template.id)!
-          : { id: nextId(next.templates, "TP-"), name: "", type: "定期巡检", items: [] };
-        Object.assign(record, { name: name.trim(), type, items });
-        if (!template) next.templates.unshift(record);
-      });
+      const payload = { name: name.trim(), type, items };
+      if (template) {
+        await apiMutate(`api/templates/${encodeURIComponent(template.id)}`, "PATCH", payload);
+      } else {
+        await apiMutate("api/templates", "POST", payload);
+      }
       closeModal();
       showToast("巡检模板已保存");
     } catch (err) {

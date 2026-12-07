@@ -3,16 +3,14 @@ import { LocateFixed, Upload, X } from "lucide-react";
 import {
   buildStages,
   demoKits,
-  makeService,
-  now,
   surveyEvidence,
   today,
   validDate,
 } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { useRouter } from "@/router/hash-router";
-import { computeStockBalance, nextId, uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
-import type { Site, StockMoveLine } from "@/types/ops";
+import { uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
+import type { StockMoveLine } from "@/types/ops";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { Dialog } from "@/components/ui/Dialog";
@@ -21,7 +19,7 @@ import { FieldLabel, Input, Textarea } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 
 export const SurveyModal: React.FC = () => {
-  const { db, modal, closeModal, getBuild, getSite, availableTeams, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getBuild, getSite, availableTeams, apiMutate, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -112,7 +110,7 @@ export const SurveyModal: React.FC = () => {
     );
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (uploadingCount > 0) return;
     setError("");
@@ -138,76 +136,27 @@ export const SurveyModal: React.FC = () => {
     }
 
     try {
-      const savedId = saveChange((next) => {
-        const record = job
-          ? next.construction.find((item) => item.siteId === job.siteId)!
-          : {
-              siteId: nextId(next.sites, "PV-", 0, 4),
-              stage: 0,
-              team: "",
-              installDate: "",
-              kitId,
-              survey: { meter: "", date, notes: "", docs: {} },
-              entries: [],
-              handoff: null,
-            };
-        const hasIssued = next.stockMoves.some(
-          (move) => move.type === "出库" && move.siteIds?.includes(record.siteId)
-        );
-        const effectiveKitId = hasIssued ? record.kitId : kitId;
-        const kit = demoKits.find((k) => k.id === effectiveKitId);
-        if (!kit) throw new Error("请选择套件。");
-
-        const target: Site = site
-          ? next.sites.find((item) => item.id === site.id)!
-          : {
-              id: record.siteId,
-              name: "",
-              region: "",
-              type: "农户屋顶",
-              capacity: kit.capacity,
-              lat: latNum,
-              lng: lngNum,
-              owner: "",
-              access: "",
-              state: "待移交",
-              date: "",
-              contact: "",
-              phone: "",
-              address: "",
-              equipment: [],
-            };
-        Object.assign(target, {
-          name: name.trim(),
-          contact: contact.trim(),
-          region: region.trim(),
-          lat: latNum,
-          lng: lngNum,
-          capacity: kit.capacity,
-          address: address.trim(),
-          access: access.trim(),
-        });
-        Object.assign(record, {
-          team,
-          installDate,
-          kitId: effectiveKitId,
-          survey: {
-            meter: meter.trim(),
-            date,
-            notes: notes.trim(),
-            docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, Boolean(docs[key])])),
-            docPhotos,
-          },
-        });
-        if (!job) {
-          next.sites.unshift(target);
-          next.construction.unshift(record);
-        }
-        return record.siteId;
+      const res = await apiMutate<{ siteId: string }>("api/construction/survey", "POST", {
+        siteId: job?.siteId || "",
+        name: name.trim(),
+        contact: contact.trim(),
+        region: region.trim(),
+        meter: meter.trim(),
+        date,
+        installDate,
+        team,
+        kitId,
+        lat: latNum,
+        lng: lngNum,
+        address: address.trim(),
+        access: access.trim(),
+        notes: notes.trim(),
+        docs: Object.fromEntries(surveyEvidence.map(([key]) => [key, Boolean(docs[key])])),
+        docPhotos,
       });
       closeModal();
       showToast("勘查记录已保存");
-      navigate("buildjob", { id: savedId });
+      navigate("buildjob", { id: res.siteId });
     } catch (err) {
       setError(t((err as Error).message));
     }
@@ -386,7 +335,7 @@ export const StageModal: React.FC = () => {
     currentUser,
     availableTeams,
     canonicalPersonId,
-    saveChange,
+    apiMutate,
     showToast,
   } = useOps();
   const staffOptions = useStaffOptions();
@@ -481,7 +430,7 @@ export const StageModal: React.FC = () => {
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (uploadingCount > 0) return;
     setError("");
@@ -490,17 +439,14 @@ export const StageModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const project = next.construction.find((item) => item.siteId === job.siteId)!;
-        if (advance && project.stage !== stageIndex - 1) {
-          throw new Error("施工阶段已更新，请刷新后重试。");
-        }
-        const cleanedEvidencePhotos: Record<string, string[]> = {};
-        for (const [evKey, imgs] of Object.entries(evidencePhotos)) {
-          if (imgs.length > 0) cleanedEvidencePhotos[evKey] = imgs;
-        }
-        const record = {
-          stage: stageIndex,
+      const cleanedEvidencePhotos: Record<string, string[]> = {};
+      for (const [evKey, imgs] of Object.entries(evidencePhotos)) {
+        if (imgs.length > 0) cleanedEvidencePhotos[evKey] = imgs;
+      }
+      await apiMutate(
+        `api/construction/${encodeURIComponent(job.siteId)}/stages/${stageIndex}`,
+        "PUT",
+        {
           date,
           notes: notes.trim(),
           photos,
@@ -508,17 +454,8 @@ export const StageModal: React.FC = () => {
           evidencePhotos: cleanedEvidencePhotos,
           sample,
           author,
-          ...(current ? { updated: today } : {}),
-        };
-        const slot = project.entries.findIndex((item) => item.stage === stageIndex);
-        if (slot < 0) project.entries.push(record);
-        else project.entries[slot] = record;
-        if (advance) project.stage = stageIndex;
-        if (stageIndex === 2) {
-          const s = next.sites.find((item) => item.id === job.siteId);
-          if (s) s.date = date;
         }
-      });
+      );
       closeModal();
       showToast(advance ? t("阶段已更新 · {0}", t(stage.label)) : "工序留档已保存");
     } catch (err) {
@@ -679,7 +616,7 @@ export const StageModal: React.FC = () => {
 };
 
 export const HandoffModal: React.FC = () => {
-  const { modal, closeModal, getBuild, assignablePeople, saveChange, showToast } = useOps();
+  const { modal, closeModal, getBuild, assignablePeople, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
@@ -702,7 +639,7 @@ export const HandoffModal: React.FC = () => {
 
   if (!open || !job || job.stage !== 5 || job.handoff) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     if (!validDate(date) || (approved && date < approved) || date > today) {
@@ -710,18 +647,9 @@ export const HandoffModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const project = next.construction.find((item) => item.siteId === job.siteId)!;
-        if (project.stage !== 5 || project.handoff) {
-          throw new Error("当前站点已移交，或并网阶段已变化。");
-        }
-        const site = next.sites.find((item) => item.id === job.siteId)!;
-        project.handoff = { date, owner };
-        Object.assign(site, {
-          state: "在管",
-          owner,
-          service: makeService(date, "施工移交"),
-        });
+      await apiMutate(`api/construction/${encodeURIComponent(job.siteId)}/handoff`, "POST", {
+        date,
+        owner,
       });
       closeModal();
       showToast("站点已移交，7 年服务期已建立");
@@ -772,7 +700,7 @@ export const HandoffModal: React.FC = () => {
 };
 
 export const ServiceTermModal: React.FC = () => {
-  const { modal, closeModal, getSite, saveChange, showToast } = useOps();
+  const { modal, closeModal, getSite, apiMutate, showToast } = useOps();
   const { t } = useI18n();
 
   const open = modal.type === "service-edit";
@@ -792,7 +720,7 @@ export const ServiceTermModal: React.FC = () => {
 
   if (!open || !site || site.state === "待移交") return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const year = Number(start.slice(0, 4));
@@ -801,9 +729,9 @@ export const ServiceTermModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const target = next.sites.find((item) => item.id === site.id);
-        if (target) target.service = makeService(start, source.trim());
+      await apiMutate(`api/sites/${encodeURIComponent(site.id)}/service`, "PATCH", {
+        start,
+        source: source.trim(),
       });
       closeModal();
       showToast("运维服务期已保存");
@@ -839,7 +767,7 @@ export const ServiceTermModal: React.FC = () => {
 };
 
 export const SkuModal: React.FC = () => {
-  const { db, modal, closeModal, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, apiMutate, showToast } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
 
@@ -861,7 +789,7 @@ export const SkuModal: React.FC = () => {
     setError("");
   }, [open, existing]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const key = id.trim().toUpperCase();
@@ -871,19 +799,20 @@ export const SkuModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const stored = next.skus.find((entry) => entry.id === key);
-        if (stored && !existing) throw new Error("此物料编码已存在。");
-        if (
-          stored &&
-          stored.unit !== unit.trim() &&
-          next.stockMoves.some((move) => move.lines.some((line) => line.sku === key))
-        ) {
-          throw new Error("该型号已有流水，计量单位须继续沿用。");
-        }
-        if (stored) Object.assign(stored, { model: model.trim(), unit: unit.trim(), min: minNum });
-        else next.skus.push({ id: key, model: model.trim(), unit: unit.trim(), min: minNum });
-      });
+      if (existing) {
+        await apiMutate(`api/skus/${encodeURIComponent(existing.id)}`, "PATCH", {
+          model: model.trim(),
+          unit: unit.trim(),
+          min: minNum,
+        });
+      } else {
+        await apiMutate("api/skus", "POST", {
+          id: key,
+          model: model.trim(),
+          unit: unit.trim(),
+          min: minNum,
+        });
+      }
       closeModal();
       showToast("物料型号已保存");
       navigate("warehouse", { tab: "stock" });
@@ -942,7 +871,7 @@ export const SkuModal: React.FC = () => {
 };
 
 export const StockReceiveModal: React.FC = () => {
-  const { db, modal, closeModal, tech, currentUser, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, tech, currentUser, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
   const { navigate } = useRouter();
@@ -965,7 +894,7 @@ export const StockReceiveModal: React.FC = () => {
     setError("");
   }, [open, modal, db.skus, currentUser, tech]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     const qtyNum = Number(qty);
@@ -974,19 +903,12 @@ export const StockReceiveModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        if (!next.skus.some((item) => item.id === sku)) {
-          throw new Error("该型号不可用。");
-        }
-        next.stockMoves.unshift({
-          id: nextId(next.stockMoves, "MV-"),
-          type: "入库",
-          date,
-          createdAt: now(),
-          notes: notes.trim(),
-          operator,
-          lines: [{ sku, qty: qtyNum }],
-        });
+      await apiMutate("api/stock-moves/receive", "POST", {
+        sku,
+        qty: qtyNum,
+        date,
+        operator,
+        notes: notes.trim(),
       });
       closeModal();
       showToast("进货已入库并更新结存");
@@ -1052,7 +974,7 @@ export const StockReceiveModal: React.FC = () => {
 };
 
 export const StockIssueModal: React.FC = () => {
-  const { db, modal, closeModal, stockBalance, tech, currentUser, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, stockBalance, tech, currentUser, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t, fmt } = useI18n();
 
@@ -1112,7 +1034,7 @@ export const StockIssueModal: React.FC = () => {
   const pendingLines: StockMoveLine[] = Array.from(lineSlots, ([sku, qty]) => ({ sku, qty }));
   const shortages = pendingLines.filter(({ sku, qty }) => qty > (stockBalance.get(sku) || 0));
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     if (pendingJobs.length === 0) {
@@ -1124,60 +1046,16 @@ export const StockIssueModal: React.FC = () => {
       return;
     }
     try {
-      saveChange((next) => {
-        const nextIssued = new Set(
-          next.stockMoves.filter((m) => m.type === "出库").flatMap((m) => m.siteIds || [])
-        );
-        const batch = next.construction.filter(
-          (job) =>
-            job.installDate === date &&
-            (!team || job.team === team) &&
-            !nextIssued.has(job.siteId) &&
-            !job.handoff
-        );
-        const snapshot = initialBatchRef.current;
-        if (batch.length === 0) {
-          throw new Error("该日没有待发料住户。");
-        }
-        if (
-          batch.length !== snapshot.length ||
-          batch.some(
-            (job) => !snapshot.some((old) => old.siteId === job.siteId && old.kitId === job.kitId)
-          )
-        ) {
-          throw new Error("安装计划或发料状态已变化，请重新核对后提交。");
-        }
-        const freshSlots = new Map<string, number>();
-        for (const job of batch) {
-          const kit = demoKits.find((k) => k.id === job.kitId);
-          if (!kit) continue;
-          for (const [sku, qty] of Object.entries(kit.amounts)) {
-            freshSlots.set(sku, (freshSlots.get(sku) || 0) + qty);
-          }
-        }
-        const freshLines: StockMoveLine[] = Array.from(freshSlots, ([sku, qty]) => ({ sku, qty }));
-        if (freshLines.length === 0) {
-          throw new Error("该日没有待发料住户。");
-        }
-        const freshBalance = computeStockBalance(next);
-        if (freshLines.some(({ sku, qty }) => qty > (freshBalance.get(sku) || 0))) {
-          throw new Error("库存已变化，本批物料无法全部出库。");
-        }
-        next.stockMoves.unshift({
-          id: nextId(next.stockMoves, "MV-"),
-          date: outDate,
-          installDate: date,
-          createdAt: now(),
-          type: "出库",
-          team,
-          operator,
-          notes: notes.trim(),
-          lines: freshLines,
-          siteIds: batch.map((job) => job.siteId),
-        });
+      const res = await apiMutate<{ issuedCount: number }>("api/stock-moves/issue", "POST", {
+        installDate: date,
+        date: outDate,
+        team,
+        operator,
+        notes: notes.trim(),
+        expectedSiteIds: initialBatchRef.current.map((j) => j.siteId),
       });
       closeModal();
-      showToast(t("已完成 {0} 户安装物料出库", fmt(pendingJobs.length)));
+      showToast(t("已完成 {0} 户安装物料出库", fmt(res.issuedCount || pendingJobs.length)));
     } catch (err) {
       setError(t((err as Error).message));
     }

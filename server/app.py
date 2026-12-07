@@ -1,11 +1,10 @@
-"""Authentication, state sync, compressed photo storage, user management, and static delivery."""
+"""Authentication, normalized SQLite entity CRUD APIs, compressed photos, and static delivery."""
 
 import hashlib
 import json
 import os
 import re
 import secrets
-import sqlite3
 import sys
 import time
 from contextlib import closing
@@ -28,25 +27,39 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import db as store
+
 PREFIX = "/solar-ops/"
 MOBILE_ENTRY = PREFIX + "mobile"
-STATE = Path(os.environ.get("SOLAR_STATE", "/var/lib/solar-ops"))
-STATE_DB = STATE / "app_state.sqlite3"
-UPLOAD_DIR = STATE / "uploads"
+STATE = store.STATE
+UPLOAD_DIR = store.UPLOAD_DIR
 ASSETS = Path(__file__).resolve().parent.parent / "dist"
 SESSION_AGE = 12 * 60 * 60
 USER_PATTERN = re.compile(r"[a-z0-9_.-]{2,32}")
+SKU_PATTERN = re.compile(r"[A-Z0-9-]{1,24}")
 PHOTO_ID_PATTERN = re.compile(r"[0-9a-f]{24}")
 HASH_ROUTE = re.compile(r"#/[a-z]+(?:\?[^#\r\n]{0,500})?")
-ROLES = {"admin", "dispatcher", "field"}
-PHOTO_SCOPES = {"field", "id_doc"}
-MAX_PHOTO_BYTES = 1_048_576  # 1 MB cap: accepts compressed JPEG only
-MAX_STATE_BYTES = 6 * 1024 * 1024
+MAX_PHOTO_BYTES = 1_048_576  # 1 MB cap: compressed JPEG only
 _last_cleanup_ts = 0.0
+
+def _load_or_create_secret() -> str:
+    STATE.mkdir(parents=True, exist_ok=True)
+    secret_path = STATE / "secret"
+    if not secret_path.exists():
+        try:
+            fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, (secrets.token_hex(32) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            pass
+    return secret_path.read_text().strip()
+
 
 app = Flask(__name__)
 app.config.update(
-    SECRET_KEY=(STATE / "secret").read_text().strip(),
+    SECRET_KEY=_load_or_create_secret(),
     SESSION_COOKIE_NAME="solar_ops_session",
     SESSION_COOKIE_PATH=PREFIX,
     SESSION_COOKIE_SECURE=os.environ.get("SOLAR_ALLOW_HTTP") != "1",
@@ -64,251 +77,41 @@ COPY = {
 }
 DUMMY_HASH = generate_password_hash(secrets.token_hex(32))
 
-
-def connect():
-    db = sqlite3.connect(STATE / "accounts.sqlite3", timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=10000")
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+store.init_db()
 
 
-def accounts_write_connect():
-    db = sqlite3.connect(STATE / "accounts.sqlite3", timeout=10, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=10000")
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
-
-
-def state_connect():
-    db = sqlite3.connect(STATE_DB, timeout=10, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=10000")
-    return db
-
-
-def _extract_photo_ids(text):
-    return set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", text or ""))
-
-
-def _extract_id_doc_photo_ids(db_obj):
-    pids = set()
-    construction = db_obj.get("construction") if isinstance(db_obj, dict) else None
-    if not isinstance(construction, list):
-        return pids
-    for job in construction:
-        if not isinstance(job, dict):
-            continue
-        survey = job.get("survey")
-        if not isinstance(survey, dict):
-            continue
-        doc_photos = survey.get("docPhotos")
-        if not isinstance(doc_photos, dict):
-            continue
-        for key in ("idCopy", "householdCopy"):
-            val = doc_photos.get(key)
-            if isinstance(val, str):
-                pids.update(_extract_photo_ids(val))
-            elif isinstance(val, list):
-                for entry in val:
-                    if isinstance(entry, str):
-                        pids.update(_extract_photo_ids(entry))
-    return pids
-
-
-def _promote_existing_id_doc_photos(sdb, id_doc_pids):
-    targets = sorted(set(id_doc_pids or []))
-    if not targets:
-        return 0
-    updated = 0
-    for start in range(0, len(targets), 400):
-        chunk = targets[start : start + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        cur = sdb.execute(
-            f"UPDATE photos SET scope='id_doc' WHERE photo_id IN ({placeholders}) AND scope!='id_doc'",
-            chunk,
-        )
-        updated += cur.rowcount or 0
-    return updated
-
-
-def init_db():
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(STATE / "accounts.sqlite3", timeout=10, isolation_level=None)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=10000")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    username TEXT PRIMARY KEY,
-                    password_hash TEXT NOT NULL,
-                    display_name TEXT NOT NULL DEFAULT '',
-                    role TEXT NOT NULL DEFAULT 'field',
-                    team TEXT NOT NULL DEFAULT '',
-                    active INTEGER NOT NULL DEFAULT 1,
-                    created_at INTEGER NOT NULL DEFAULT 0
-                )
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS logins (
-                    token_hash TEXT PRIMARY KEY,
-                    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                    expires INTEGER NOT NULL
-                )
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS pending_owner_migrations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    old_name TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                )
-            """)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS ambiguous_legacy_names (
-                    legacy_name TEXT PRIMARY KEY,
-                    recorded_at INTEGER NOT NULL
-                )
-            """)
-            existing_cols = {
-                row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()
-            }
-            migrations = [
-                ("display_name", "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"),
-                ("role", "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'field'"),
-                ("team", "ALTER TABLE users ADD COLUMN team TEXT NOT NULL DEFAULT ''"),
-                ("active", "ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
-                ("created_at", "ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"),
-            ]
-            for col_name, stmt in migrations:
-                if col_name not in existing_cols:
-                    db.execute(stmt)
-            admin_count = db.execute(
-                "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1"
-            ).fetchone()[0]
-            total_count = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            now_ts = int(time.time())
-            if total_count > 0 and admin_count == 0:
-                db.execute(
-                    """
-                    UPDATE users
-                    SET role='admin',
-                        active=1,
-                        display_name=CASE WHEN display_name='' THEN username ELSE display_name END,
-                        created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END
-                    """,
-                    (now_ts,),
-                )
-            dup_rows = db.execute(
-                """
-                SELECT CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END AS eff_name
-                FROM users
-                GROUP BY eff_name
-                HAVING COUNT(*) > 1
-                """
-            ).fetchall()
-            for dr in dup_rows:
-                db.execute(
-                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
-                    (dr["eff_name"], now_ts),
-                )
-            db.execute("COMMIT")
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-
-    with closing(state_connect()) as sdb:
-        sdb.execute("BEGIN IMMEDIATE")
-        try:
-            sdb.execute("""
-                CREATE TABLE IF NOT EXISTS workspace_state (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    version INTEGER NOT NULL DEFAULT 0,
-                    generation INTEGER NOT NULL DEFAULT 1,
-                    payload TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    updated_by TEXT NOT NULL DEFAULT ''
-                )
-            """)
-            ws_cols = {
-                row["name"] for row in sdb.execute("PRAGMA table_info(workspace_state)").fetchall()
-            }
-            if "generation" not in ws_cols:
-                sdb.execute(
-                    "ALTER TABLE workspace_state ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
-                )
-            sdb.execute("""
-                CREATE TABLE IF NOT EXISTS photos (
-                    photo_id TEXT PRIMARY KEY,
-                    scope TEXT NOT NULL DEFAULT 'field',
-                    uploaded_by TEXT NOT NULL DEFAULT '',
-                    bytes INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL DEFAULT 0
-                )
-            """)
-            sdb.execute("""
-                CREATE TABLE IF NOT EXISTS photo_access_log (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    photo_id TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    accessed_at INTEGER NOT NULL
-                )
-            """)
-            ws_row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
-            if ws_row and ws_row["payload"]:
-                try:
-                    existing_ws = json.loads(ws_row["payload"])
-                    _promote_existing_id_doc_photos(sdb, _extract_id_doc_photo_ids(existing_ws))
-                except Exception:
-                    pass
-            sdb.execute("COMMIT")
-        except Exception:
-            if sdb.in_transaction:
-                sdb.execute("ROLLBACK")
-            raise
-
-
-init_db()
+class ApiError(Exception):
+    def __init__(self, status: int, error: str, message: str = "", extra: dict | None = None):
+        super().__init__(message or error)
+        self.status = status
+        self.body = {"error": error}
+        if message:
+            self.body["message"] = message
+        if extra:
+            self.body.update(extra)
 
 
 def db_conn():
     if "db" not in g:
-        g.db = connect()
+        g.db = store.connect()
     return g.db
-
-
-def state_db_conn():
-    if "sdb" not in g:
-        g.sdb = state_connect()
-    return g.sdb
 
 
 @app.teardown_appcontext
 def close_db(_error):
     if "db" in g:
         g.db.close()
-    if "sdb" in g:
-        g.sdb.close()
 
 
-def token_hash(token):
+def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _user_dict(row):
+def _user_dict(row) -> dict:
     return {
         "username": row["username"],
         "displayName": row["display_name"] or row["username"],
-        "role": row["role"] if row["role"] in ROLES else "field",
+        "role": row["role"] if row["role"] in store.ROLES else "field",
         "team": row["team"] or "",
         "active": bool(row["active"]),
         "createdAt": int(row["created_at"] or 0),
@@ -336,7 +139,7 @@ def current_user():
     return rec["username"] if rec else None
 
 
-def csrf_token():
+def csrf_token() -> str:
     if "csrf" not in session:
         session["csrf"] = secrets.token_urlsafe(24)
     return session["csrf"]
@@ -349,12 +152,10 @@ def verify_csrf():
         abort(403)
 
 
-def verify_api_csrf():
+def verify_api_csrf() -> bool:
     expected = session.get("csrf")
     actual = request.headers.get("X-CSRF-Token", "")
-    if not expected or not actual.isascii() or not secrets.compare_digest(expected, actual):
-        return False
-    return True
+    return bool(expected and actual.isascii() and secrets.compare_digest(expected, actual))
 
 
 def require_api_user():
@@ -373,6 +174,29 @@ def require_api_admin():
     return user, None
 
 
+def run_write_tx(handler, admin_only: bool = False):
+    user, err = require_api_admin() if admin_only else require_api_user()
+    if err:
+        return err
+    if not verify_api_csrf():
+        return jsonify({"error": "csrf_failed"}), 403
+    body = request.get_json(silent=True) or {}
+    conn = db_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        result, status = handler(conn, user, body)
+        conn.execute("COMMIT")
+        return jsonify(result), status
+    except ApiError as exc:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        return jsonify(exc.body), exc.status
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 @app.after_request
 def secure_headers(response):
     if "Cache-Control" not in response.headers:
@@ -381,6 +205,9 @@ def secure_headers(response):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["X-Frame-Options"] = "DENY"
     return response
+
+
+# ---- Authentication Routes ----
 
 
 @app.route(PREFIX + "login", methods=["GET", "POST"])
@@ -398,9 +225,7 @@ def login():
         username = request.form.get("username", "").strip().lower()
         password = request.form.get("password", "")
         db = db_conn()
-        row = db.execute(
-            "SELECT password_hash, active FROM users WHERE username=?", (username,)
-        ).fetchone()
+        row = db.execute("SELECT password_hash, active FROM users WHERE username=?", (username,)).fetchone()
         valid = (
             row is not None
             and row["active"] == 1
@@ -411,16 +236,22 @@ def login():
             check_password_hash(DUMMY_HASH, password)
         if valid:
             auth = secrets.token_urlsafe(32)
-            now = int(time.time())
-            with db:
-                db.execute("DELETE FROM logins WHERE expires<=?", (now,))
+            now_ts = int(time.time())
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("DELETE FROM logins WHERE expires<=?", (now_ts,))
                 old_token = session.get("auth")
                 if old_token:
                     db.execute("DELETE FROM logins WHERE token_hash=?", (token_hash(old_token),))
                 db.execute(
-                    "INSERT INTO logins VALUES (?, ?, ?)",
-                    (token_hash(auth), username, now + SESSION_AGE),
+                    "INSERT INTO logins (token_hash, username, expires) VALUES (?, ?, ?)",
+                    (token_hash(auth), username, now_ts + SESSION_AGE),
                 )
+                db.execute("COMMIT")
+            except Exception:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
             session.clear()
             session.permanent = True
             session["auth"] = auth
@@ -461,8 +292,14 @@ def logout():
     language = request.form.get("lang", "zh-CN")
     if token:
         db = db_conn()
-        with db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
             db.execute("DELETE FROM logins WHERE token_hash=?", (token_hash(token),))
+            db.execute("COMMIT")
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
     session.clear()
     arguments = {}
     if request.form.get("view") == "mobile":
@@ -472,206 +309,85 @@ def logout():
     return redirect(url_for("login", **arguments), 303)
 
 
-# ---- Multi-device State Sync API ----
+# ---- Workspace Snapshot Read / First-Boot Seed / Reset ----
 
 
-def _empty_workspace_dict():
-    return {
-        "sites": [],
-        "tickets": [],
-        "plans": [],
-        "templates": [
-            {
-                "id": "TP-01",
-                "name": "光伏站点标准巡检",
-                "type": "定期巡检",
-                "items": ["检查支架、外观和接线状态", "检查逆变器和发电读数", "完成并现场签认"],
-            },
-            {
-                "id": "TP-02",
-                "name": "组件清洗",
-                "type": "组件清洗",
-                "items": ["确认作业条件与现场防护", "清洗组件表面", "检查清洗后组件及现场"],
-            },
-        ],
-        "parts": [],
-        "replacements": [],
-        "construction": [],
-        "skus": [],
-        "stockMoves": [],
-        "lifecycleVersion": 2,
-    }
+@app.get(PREFIX + "api/state")
+def get_state():
+    _user, err = require_api_user()
+    if err:
+        return err
+    conn = db_conn()
+    initialized, revision = store.get_meta_status(conn)
+    if not initialized:
+        return jsonify({"initialized": False, "revision": revision, "db": None})
+    return jsonify({"initialized": True, "revision": revision, "db": store.load_full_workspace(conn)})
 
 
-def _has_inline_id_doc(db_obj):
-    construction = db_obj.get("construction")
-    if not isinstance(construction, list):
-        return False
-    for job in construction:
-        if not isinstance(job, dict):
-            continue
-        survey = job.get("survey")
-        if not isinstance(survey, dict):
-            continue
-        doc_photos = survey.get("docPhotos")
-        if not isinstance(doc_photos, dict):
-            continue
-        for key in ("idCopy", "householdCopy"):
-            val = doc_photos.get(key)
-            if isinstance(val, str) and val.strip().lower().startswith("data:image/"):
-                return True
-            if isinstance(val, list):
-                for entry in val:
-                    if isinstance(entry, str) and entry.strip().lower().startswith("data:image/"):
-                        return True
-    return False
+@app.get(PREFIX + "api/state/version")
+def get_state_version():
+    _user, err = require_api_user()
+    if err:
+        return err
+    initialized, revision = store.get_meta_status(db_conn())
+    return jsonify({"initialized": initialized, "revision": revision})
 
 
-def _find_missing_photo_refs(sdb, photo_ids):
-    referenced = sorted(set(photo_ids or []))
-    if not referenced:
-        return []
-    present = set()
-    for start in range(0, len(referenced), 400):
-        chunk = referenced[start : start + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = sdb.execute(
-            f"SELECT photo_id FROM photos WHERE photo_id IN ({placeholders})",
-            chunk,
-        ).fetchall()
-        present.update(r["photo_id"] for r in rows)
-    return [pid for pid in referenced if pid not in present]
+@app.post(PREFIX + "api/state/bootstrap")
+def bootstrap_state():
+    def _handle(conn, _user, body):
+        initialized, revision = store.get_meta_status(conn)
+        if initialized or revision > 0:
+            raise ApiError(409, "already_initialized", "工作区已初始化。")
+        db_obj = body.get("db")
+        if not isinstance(db_obj, dict) or not isinstance(db_obj.get("sites"), list):
+            raise ApiError(400, "invalid_payload", "无效的初始化数据包。")
+        store.import_workspace_dict(conn, db_obj)
+        next_rev = store.bump_revision(conn, initialized=True)
+        return {"ok": True, "revision": next_rev, "initialized": True}, 200
+
+    return run_write_tx(_handle)
 
 
-def _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs):
-    targets = sorted(set(id_doc_pids or []))
-    if not targets:
-        return []
-    scopes = {}
-    for start in range(0, len(targets), 400):
-        chunk = targets[start : start + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        rows = sdb.execute(
-            f"SELECT photo_id, scope FROM photos WHERE photo_id IN ({placeholders})",
-            chunk,
-        ).fetchall()
-        for r in rows:
-            scopes[r["photo_id"]] = r["scope"]
-    invalid = []
-    for pid in targets:
-        if pid in scopes:
-            if scopes[pid] != "id_doc":
-                invalid.append(pid)
-        elif pid not in existing_refs:
-            invalid.append(pid)
-    return invalid
+@app.post(PREFIX + "api/state/reset")
+def reset_state():
+    def _handle(conn, _user, body):
+        mode = str(body.get("mode", "blank")).strip()
+        if mode not in {"blank", "uninitialized"}:
+            raise ApiError(400, "invalid_reset_mode", "无效的重置模式。")
+        keep_tpl = mode == "blank"
+        store.clear_business_tables(conn, keep_standard_templates=keep_tpl)
+        next_rev = store.bump_revision(conn, initialized=keep_tpl)
+        return {
+            "ok": True,
+            "mode": mode,
+            "initialized": keep_tpl,
+            "revision": next_rev,
+        }, 200
+
+    return run_write_tx(_handle, admin_only=True)
 
 
-def _migrate_legacy_owner_name_in_workspace(old_name, username, actor):
-    if not old_name or not username or old_name == username:
-        return 0
-    now_ts = int(time.time())
-    with closing(state_connect()) as sdb:
-        sdb.execute("BEGIN IMMEDIATE")
-        try:
-            row = sdb.execute("SELECT version, payload FROM workspace_state WHERE id=1").fetchone()
-            if not row or not row["payload"]:
-                sdb.execute("COMMIT")
-                return 0
-            db_obj = json.loads(row["payload"])
-            changes = 0
-            for list_key, field in (
-                ("tickets", "owner"),
-                ("sites", "owner"),
-                ("plans", "owner"),
-                ("parts", "actor"),
-                ("stockMoves", "operator"),
-            ):
-                items = db_obj.get(list_key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict) and item.get(field) == old_name:
-                            item[field] = username
-                            changes += 1
-            jobs = db_obj.get("construction")
-            if isinstance(jobs, list):
-                for job in jobs:
-                    if not isinstance(job, dict):
-                        continue
-                    handoff = job.get("handoff")
-                    if isinstance(handoff, dict) and handoff.get("owner") == old_name:
-                        handoff["owner"] = username
-                        changes += 1
-                    entries = job.get("entries")
-                    if isinstance(entries, list):
-                        for entry in entries:
-                            if isinstance(entry, dict) and entry.get("author") == old_name:
-                                entry["author"] = username
-                                changes += 1
-            if changes > 0:
-                new_payload = json.dumps(db_obj, ensure_ascii=False, separators=(",", ":"))
-                sdb.execute(
-                    "UPDATE workspace_state SET version=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
-                    (row["version"] + 1, new_payload, now_ts, actor),
-                )
-            sdb.execute("COMMIT")
-            return changes
-        except Exception:
-            if sdb.in_transaction:
-                sdb.execute("ROLLBACK")
-            raise
+# ---- Compressed-Only Photo APIs ----
 
 
-def _drain_pending_owner_migrations(target_username=None):
-    total_migrated = 0
-    with closing(accounts_write_connect()) as adb:
-        if target_username:
-            pending_rows = adb.execute(
-                "SELECT id, old_name, username, actor FROM pending_owner_migrations WHERE username=? ORDER BY id ASC",
-                (target_username,),
-            ).fetchall()
-        else:
-            pending_rows = adb.execute(
-                "SELECT id, old_name, username, actor FROM pending_owner_migrations ORDER BY id ASC"
-            ).fetchall()
-    for prow in pending_rows:
-        changed = _migrate_legacy_owner_name_in_workspace(
-            prow["old_name"], prow["username"], prow["actor"]
-        )
-        total_migrated += changed
-        with closing(accounts_write_connect()) as adb:
-            adb.execute("BEGIN IMMEDIATE")
-            try:
-                adb.execute("DELETE FROM pending_owner_migrations WHERE id=?", (prow["id"],))
-                adb.execute("COMMIT")
-            except Exception:
-                if adb.in_transaction:
-                    adb.execute("ROLLBACK")
-                raise
-    return total_migrated
-
-
-def cleanup_orphan_photos(sdb, grace_seconds=86400):
+def cleanup_orphan_photos(conn, grace_seconds: int = 86400) -> int:
     cutoff = int(time.time()) - max(0, int(grace_seconds))
-    orphans = []
-    sdb.execute("BEGIN IMMEDIATE")
+    orphans: list[str] = []
+    conn.execute("BEGIN IMMEDIATE")
     try:
-        row = sdb.execute("SELECT payload FROM workspace_state WHERE id=1").fetchone()
-        latest_payload = row["payload"] if row else ""
-        referenced = set(re.findall(r"api/photos/([0-9a-f]{24})\.jpg", latest_payload or ""))
-        rows = sdb.execute(
-            "SELECT photo_id FROM photos WHERE created_at <= ?", (cutoff,)
-        ).fetchall()
+        referenced = store.collect_all_referenced_photo_ids(conn)
+        rows = conn.execute("SELECT photo_id FROM photos WHERE created_at <= ?", (cutoff,)).fetchall()
         orphans = [r["photo_id"] for r in rows if r["photo_id"] not in referenced]
         if orphans:
             for start in range(0, len(orphans), 400):
                 chunk = orphans[start : start + 400]
                 placeholders = ",".join("?" for _ in chunk)
-                sdb.execute(f"DELETE FROM photos WHERE photo_id IN ({placeholders})", chunk)
-        sdb.execute("COMMIT")
+                conn.execute(f"DELETE FROM photos WHERE photo_id IN ({placeholders})", chunk)
+        conn.execute("COMMIT")
     except Exception:
-        if sdb.in_transaction:
-            sdb.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     for pid in orphans:
         try:
@@ -681,318 +397,9 @@ def cleanup_orphan_photos(sdb, grace_seconds=86400):
     return len(orphans)
 
 
-@app.get(PREFIX + "api/state")
-def get_state():
-    _user, err = require_api_user()
-    if err:
-        return err
-    _drain_pending_owner_migrations()
-    row = state_db_conn().execute(
-        "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
-    ).fetchone()
-    if not row or not row["payload"]:
-        return jsonify(
-            {
-                "initialized": False,
-                "version": row["version"] if row else 0,
-                "generation": row["generation"] if row else 1,
-                "updatedAt": row["updated_at"] if row else 0,
-                "updatedBy": row["updated_by"] if row else "",
-                "db": None,
-            }
-        )
-    return jsonify(
-        {
-            "initialized": True,
-            "version": row["version"],
-            "generation": row["generation"],
-            "updatedAt": row["updated_at"],
-            "updatedBy": row["updated_by"],
-            "db": json.loads(row["payload"]),
-        }
-    )
-
-
-@app.get(PREFIX + "api/state/version")
-def get_state_version():
-    _user, err = require_api_user()
-    if err:
-        return err
-    row = state_db_conn().execute(
-        "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
-    ).fetchone()
-    if not row or not row["payload"]:
-        return jsonify(
-            {
-                "initialized": False,
-                "version": row["version"] if row else 0,
-                "generation": row["generation"] if row else 1,
-                "updatedAt": row["updated_at"] if row else 0,
-                "updatedBy": row["updated_by"] if row else "",
-            }
-        )
-    return jsonify(
-        {
-            "initialized": True,
-            "version": row["version"],
-            "generation": row["generation"],
-            "updatedAt": row["updated_at"],
-            "updatedBy": row["updated_by"],
-        }
-    )
-
-
-@app.put(PREFIX + "api/state")
-def put_state():
-    global _last_cleanup_ts
-    user, err = require_api_user()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    raw = request.get_data()
-    if len(raw) > MAX_STATE_BYTES:
-        return jsonify({"error": "state_too_large", "message": "数据体过大，请减少内嵌图片后再保存。"}), 413
-    try:
-        body = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return jsonify({"error": "invalid_json"}), 400
-    base_version = body.get("baseVersion")
-    base_generation = body.get("baseGeneration")
-    initialize = bool(body.get("initialize"))
-    db_obj = body.get("db")
-    if (
-        not isinstance(base_version, int)
-        or base_version < 0
-        or (base_generation is not None and (not isinstance(base_generation, int) or base_generation < 1))
-        or not isinstance(db_obj, dict)
-        or not isinstance(db_obj.get("sites"), list)
-        or not isinstance(db_obj.get("tickets"), list)
-    ):
-        return jsonify({"error": "invalid_payload"}), 400
-    if _has_inline_id_doc(db_obj):
-        return (
-            jsonify(
-                {
-                    "error": "inline_id_doc_forbidden",
-                    "message": "身份证/户口本敏感证件照片必须通过受控附件接口上传。",
-                }
-            ),
-            400,
-        )
-
-    payload_text = json.dumps(db_obj, ensure_ascii=False, separators=(",", ":"))
-    incoming_refs = _extract_photo_ids(payload_text)
-    id_doc_pids = _extract_id_doc_photo_ids(db_obj)
-    now_ts = int(time.time())
-    sdb = state_db_conn()
-    sdb.execute("BEGIN IMMEDIATE")
-    try:
-        row = sdb.execute(
-            "SELECT version, generation, payload, updated_at, updated_by FROM workspace_state WHERE id=1"
-        ).fetchone()
-        if row is None:
-            if base_version != 0 or (base_generation is not None and base_generation != 1):
-                sdb.execute("ROLLBACK")
-                return jsonify({"error": "uninitialized", "version": 0, "generation": 1}), 409
-            existing_refs = set()
-            missing_photos = _find_missing_photo_refs(sdb, incoming_refs)
-            if missing_photos:
-                sdb.execute("ROLLBACK")
-                return (
-                    jsonify(
-                        {
-                            "error": "missing_photo_ref",
-                            "missing": missing_photos,
-                            "message": "部分新增引用的照片尚未完成上传或已被清理，请重新上传后再保存。",
-                        }
-                    ),
-                    422,
-                )
-            invalid_id_docs = _find_invalid_id_doc_scopes(sdb, id_doc_pids, existing_refs)
-            if invalid_id_docs:
-                sdb.execute("ROLLBACK")
-                return (
-                    jsonify(
-                        {
-                            "error": "invalid_id_doc_scope",
-                            "invalid": invalid_id_docs,
-                            "message": "身份证/户口本证件字段只能引用受控证件附件（id_doc）。",
-                        }
-                    ),
-                    400,
-                )
-            new_version = 1
-            generation = 1
-            sdb.execute(
-                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, ?, ?, ?)",
-                (new_version, generation, payload_text, now_ts, user["username"]),
-            )
-            sdb.execute("COMMIT")
-        elif base_generation is not None and row["generation"] != base_generation:
-            sdb.execute("ROLLBACK")
-            return (
-                jsonify(
-                    {
-                        "error": "conflict",
-                        "version": row["version"],
-                        "generation": row["generation"],
-                        "initialized": bool(row["payload"]),
-                        "updatedAt": row["updated_at"],
-                        "updatedBy": row["updated_by"],
-                        "db": json.loads(row["payload"]) if row["payload"] else None,
-                    }
-                ),
-                409,
-            )
-        elif row["payload"] == "" and not initialize:
-            sdb.execute("ROLLBACK")
-            return (
-                jsonify(
-                    {
-                        "error": "workspace_reset",
-                        "version": row["version"],
-                        "generation": row["generation"],
-                        "initialized": False,
-                        "updatedAt": row["updated_at"],
-                        "updatedBy": row["updated_by"],
-                        "db": None,
-                    }
-                ),
-                409,
-            )
-        elif row["version"] != base_version:
-            sdb.execute("ROLLBACK")
-            return (
-                jsonify(
-                    {
-                        "error": "conflict",
-                        "version": row["version"],
-                        "generation": row["generation"],
-                        "initialized": bool(row["payload"]),
-                        "updatedAt": row["updated_at"],
-                        "updatedBy": row["updated_by"],
-                        "db": json.loads(row["payload"]) if row["payload"] else None,
-                    }
-                ),
-                409,
-            )
-        else:
-            existing_obj = json.loads(row["payload"]) if row["payload"] else {}
-            existing_refs = _extract_photo_ids(row["payload"])
-            existing_id_doc_pids = _extract_id_doc_photo_ids(existing_obj)
-            missing_photos = _find_missing_photo_refs(sdb, incoming_refs - existing_refs)
-            if missing_photos:
-                sdb.execute("ROLLBACK")
-                return (
-                    jsonify(
-                        {
-                            "error": "missing_photo_ref",
-                            "missing": missing_photos,
-                            "message": "部分新增引用的照片尚未完成上传或已被清理，请重新上传后再保存。",
-                        }
-                    ),
-                    422,
-                )
-            invalid_id_docs = _find_invalid_id_doc_scopes(
-                sdb, id_doc_pids - existing_id_doc_pids, existing_refs
-            )
-            if invalid_id_docs:
-                sdb.execute("ROLLBACK")
-                return (
-                    jsonify(
-                        {
-                            "error": "invalid_id_doc_scope",
-                            "invalid": invalid_id_docs,
-                            "message": "身份证/户口本证件字段只能引用受控证件附件（id_doc）。",
-                        }
-                    ),
-                    400,
-                )
-            _promote_existing_id_doc_photos(sdb, existing_id_doc_pids)
-            new_version = base_version + 1
-            generation = row["generation"]
-            sdb.execute(
-                "UPDATE workspace_state SET version=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
-                (new_version, payload_text, now_ts, user["username"]),
-            )
-            sdb.execute("COMMIT")
-    except Exception:
-        if sdb.in_transaction:
-            sdb.execute("ROLLBACK")
-        raise
-
-    if now_ts - _last_cleanup_ts >= 300:
-        _last_cleanup_ts = now_ts
-        try:
-            cleanup_orphan_photos(sdb, grace_seconds=86400)
-        except Exception:
-            pass
-
-    return jsonify(
-        {
-            "version": new_version,
-            "generation": generation,
-            "updatedAt": now_ts,
-            "updatedBy": user["username"],
-        }
-    )
-
-
-@app.post(PREFIX + "api/state/reset")
-def reset_state():
-    user, err = require_api_admin()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    body = request.get_json(silent=True) or {}
-    mode = str(body.get("mode", "blank")).strip()
-    if mode not in {"blank", "uninitialized"}:
-        return jsonify({"error": "invalid_reset_mode"}), 400
-    next_payload = "" if mode == "uninitialized" else json.dumps(
-        _empty_workspace_dict(), ensure_ascii=False, separators=(",", ":")
-    )
-    now_ts = int(time.time())
-    sdb = state_db_conn()
-    sdb.execute("BEGIN IMMEDIATE")
-    try:
-        row = sdb.execute("SELECT version, generation FROM workspace_state WHERE id=1").fetchone()
-        if row is None:
-            new_version = 1
-            new_generation = 2
-            sdb.execute(
-                "INSERT INTO workspace_state (id, version, generation, payload, updated_at, updated_by) VALUES (1, ?, ?, ?, ?, ?)",
-                (new_version, new_generation, next_payload, now_ts, user["username"]),
-            )
-        else:
-            new_version = row["version"] + 1
-            new_generation = row["generation"] + 1
-            sdb.execute(
-                "UPDATE workspace_state SET version=?, generation=?, payload=?, updated_at=?, updated_by=? WHERE id=1",
-                (new_version, new_generation, next_payload, now_ts, user["username"]),
-            )
-        sdb.execute("COMMIT")
-    except Exception:
-        if sdb.in_transaction:
-            sdb.execute("ROLLBACK")
-        raise
-    return jsonify(
-        {
-            "ok": True,
-            "mode": mode,
-            "initialized": bool(next_payload),
-            "version": new_version,
-            "generation": new_generation,
-        }
-    )
-
-
-# ---- Compressed-Only Photo Storage API ----
-
-
 @app.post(PREFIX + "api/photos")
 def upload_photo():
+    global _last_cleanup_ts
     user, err = require_api_user()
     if err:
         return err
@@ -1000,7 +407,7 @@ def upload_photo():
         return jsonify({"error": "csrf_failed"}), 403
 
     scope = request.args.get("scope", "field").strip()
-    if scope not in PHOTO_SCOPES:
+    if scope not in store.PHOTO_SCOPES:
         scope = "field"
 
     if "file" in request.files:
@@ -1031,18 +438,25 @@ def upload_photo():
     os.replace(tmp_path, target)
 
     now_ts = int(time.time())
-    sdb = state_db_conn()
-    sdb.execute("BEGIN IMMEDIATE")
+    conn = db_conn()
+    conn.execute("BEGIN IMMEDIATE")
     try:
-        sdb.execute(
+        conn.execute(
             "INSERT INTO photos (photo_id, scope, uploaded_by, bytes, created_at) VALUES (?, ?, ?, ?, ?)",
             (photo_id, scope, user["username"], len(raw), now_ts),
         )
-        sdb.execute("COMMIT")
+        conn.execute("COMMIT")
     except Exception:
-        if sdb.in_transaction:
-            sdb.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
+
+    if now_ts - _last_cleanup_ts >= 300:
+        _last_cleanup_ts = now_ts
+        try:
+            cleanup_orphan_photos(conn, grace_seconds=86400)
+        except Exception:
+            pass
 
     return jsonify({"url": f"./api/photos/{photo_id}.jpg", "bytes": len(raw), "scope": scope}), 201
 
@@ -1055,26 +469,24 @@ def serve_photo(photo_id):
     if not PHOTO_ID_PATTERN.fullmatch(photo_id):
         abort(404)
 
-    sdb = state_db_conn()
-    meta = sdb.execute(
-        "SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)
-    ).fetchone()
+    conn = db_conn()
+    meta = conn.execute("SELECT scope, uploaded_by FROM photos WHERE photo_id=?", (photo_id,)).fetchone()
     if meta is None:
         return jsonify({"error": "unclassified_photo", "message": "照片未完成安全分类登记，禁止访问。"}), 403
     scope = meta["scope"]
     if scope == "id_doc":
         if user["role"] not in {"admin", "dispatcher"} and meta["uploaded_by"] != user["username"]:
             return jsonify({"error": "forbidden_doc", "message": "无权查看证件附件。"}), 403
-        sdb.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            sdb.execute(
+            conn.execute(
                 "INSERT INTO photo_access_log (photo_id, username, accessed_at) VALUES (?, ?, ?)",
                 (photo_id, user["username"], int(time.time())),
             )
-            sdb.execute("COMMIT")
+            conn.execute("COMMIT")
         except Exception:
-            if sdb.in_transaction:
-                sdb.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
 
     resp = send_from_directory(UPLOAD_DIR, f"{photo_id}.jpg", mimetype="image/jpeg", conditional=True)
@@ -1093,12 +505,1183 @@ def trigger_photo_cleanup():
     grace_seconds = body.get("graceSeconds", 86400)
     if not isinstance(grace_seconds, int) or grace_seconds < 0:
         return jsonify({"error": "invalid_grace_seconds"}), 400
-    sdb = state_db_conn()
-    removed = cleanup_orphan_photos(sdb, grace_seconds=grace_seconds)
+    removed = cleanup_orphan_photos(db_conn(), grace_seconds=grace_seconds)
     return jsonify({"removed": removed})
 
 
-# ---- Platform Account Management API ----
+# ---- Sites, Equipment & Parts APIs ----
+
+
+def _validate_lat_lng(lat, lng):
+    if (lat is None) != (lng is None):
+        raise ApiError(400, "invalid_coords", "经纬度需要同时填写。")
+    if lat is None:
+        return None, None
+    try:
+        lat_f = float(lat)
+        lng_f = float(lng)
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_coords", "请填写有效的经纬度。") from None
+    if not (-90 <= lat_f <= 90 and -180 <= lng_f <= 180):
+        raise ApiError(400, "invalid_coords", "请填写有效的经纬度。")
+    return lat_f, lng_f
+
+
+@app.post(PREFIX + "api/sites")
+def create_site():
+    def _handle(conn, _user, body):
+        name = str(body.get("name") or "").strip()[:80]
+        region = str(body.get("region") or "").strip()[:40]
+        if not name or not region:
+            raise ApiError(400, "invalid_site", "请填写站点名称和区域。")
+        lat, lng = _validate_lat_lng(body.get("lat"), body.get("lng"))
+        try:
+            capacity = float(body.get("capacity") or 0)
+        except (TypeError, ValueError):
+            capacity = 0.0
+        state = str(body.get("state") or "在管").strip()
+        if state not in store.VALID_SITE_STATES:
+            raise ApiError(400, "invalid_state", "无效的服务状态。")
+        site_id = store.next_entity_id(conn, "sites", "PV-", 0, 4)
+        conn.execute(
+            """
+            INSERT INTO sites (
+                id, seq, name, region, type, capacity, lat, lng, owner, access, state,
+                date, contact, phone, address, service_start, service_end, service_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '')
+            """,
+            (
+                site_id,
+                store.next_seq(conn, "sites"),
+                name,
+                region,
+                str(body.get("type") or "农户屋顶").strip(),
+                capacity,
+                lat,
+                lng,
+                str(body.get("owner") or "").strip(),
+                str(body.get("access") or "").strip(),
+                state,
+                str(body.get("date") or "").strip(),
+                str(body.get("contact") or "").strip(),
+                str(body.get("phone") or "").strip(),
+                str(body.get("address") or "").strip(),
+            ),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": site_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/sites/<site_id>")
+def update_site(site_id):
+    def _handle(conn, _user, body):
+        existing = conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone()
+        if not existing:
+            raise ApiError(404, "not_found", "站点不存在。")
+        name = str(body.get("name") if "name" in body else existing["name"]).strip()[:80]
+        region = str(body.get("region") if "region" in body else existing["region"]).strip()[:40]
+        if not name or not region:
+            raise ApiError(400, "invalid_site", "请填写站点名称和区域。")
+        lat, lng = _validate_lat_lng(
+            body.get("lat") if "lat" in body else existing["lat"],
+            body.get("lng") if "lng" in body else existing["lng"],
+        )
+        state = str(body.get("state") if "state" in body else existing["state"]).strip()
+        if state not in store.VALID_SITE_STATES:
+            raise ApiError(400, "invalid_state", "无效的服务状态。")
+        try:
+            capacity = float(body.get("capacity") if "capacity" in body else existing["capacity"])
+        except (TypeError, ValueError):
+            capacity = float(existing["capacity"])
+        conn.execute(
+            """
+            UPDATE sites
+            SET name=?, region=?, type=?, capacity=?, lat=?, lng=?, owner=?, access=?,
+                state=?, date=?, contact=?, phone=?, address=?
+            WHERE id=?
+            """,
+            (
+                name,
+                region,
+                str(body.get("type") if "type" in body else existing["type"]).strip(),
+                capacity,
+                lat,
+                lng,
+                str(body.get("owner") if "owner" in body else existing["owner"]).strip(),
+                str(body.get("access") if "access" in body else existing["access"]).strip(),
+                state,
+                str(body.get("date") if "date" in body else existing["date"]).strip(),
+                str(body.get("contact") if "contact" in body else existing["contact"]).strip(),
+                str(body.get("phone") if "phone" in body else existing["phone"]).strip(),
+                str(body.get("address") if "address" in body else existing["address"]).strip(),
+                site_id,
+            ),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": site_id, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/sites/<site_id>/service")
+def update_site_service(site_id):
+    def _handle(conn, _user, body):
+        existing = conn.execute("SELECT state FROM sites WHERE id=?", (site_id,)).fetchone()
+        if not existing:
+            raise ApiError(404, "not_found", "站点不存在。")
+        if existing["state"] == "待移交":
+            raise ApiError(409, "pending_handoff", "待移交站点请通过并网移交生效服务期。")
+        start = str(body.get("start") or "").strip()
+        source = str(body.get("source") or "").strip()[:120]
+        if not store.valid_date(start) or not (1900 <= int(start[:4]) <= 9992) or not source:
+            raise ApiError(400, "invalid_service", "请输入有效的服务开始日期和依据。")
+        svc = store.make_service(start, source)
+        conn.execute(
+            "UPDATE sites SET service_start=?, service_end=?, service_source=? WHERE id=?",
+            (svc["start"], svc["end"], svc["source"], site_id),
+        )
+        rev = store.bump_revision(conn)
+        return {"service": svc, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/sites/import")
+def import_sites():
+    def _handle(conn, _user, body):
+        mode = str(body.get("mode") or "").strip()
+        entries = body.get("entries")
+        if mode not in {"add", "update"} or not isinstance(entries, list):
+            raise ApiError(400, "invalid_import", "无效的导入数据。")
+        if mode == "add":
+            # Ensure site IDs don't collide cleanly inside transaction
+            next_seq_val = store.next_seq(conn, "sites")
+            existing_serials = {
+                r[0].lower() for r in conn.execute("SELECT serial FROM site_equipment").fetchall()
+            }
+            for s in entries:
+                for eq in s.get("equipment") or []:
+                    ser = str(eq.get("serial") or "").strip().lower()
+                    if ser and ser in existing_serials:
+                        raise ApiError(409, "duplicate_serial", f"设备序列号 {eq.get('serial')} 已存在。")
+                    if ser:
+                        existing_serials.add(ser)
+            for idx, s in enumerate(entries):
+                sid = str(s.get("id") or "")
+                if not sid or conn.execute("SELECT 1 FROM sites WHERE id=?", (sid,)).fetchone():
+                    sid = store.next_entity_id(conn, "sites", "PV-", 0, 4)
+                svc = s.get("service") or {}
+                conn.execute(
+                    """
+                    INSERT INTO sites (
+                        id, seq, name, region, type, capacity, lat, lng, owner, access, state,
+                        date, contact, phone, address, service_start, service_end, service_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        next_seq_val + len(entries) - idx,
+                        str(s.get("name") or ""),
+                        str(s.get("region") or ""),
+                        str(s.get("type") or "农户屋顶"),
+                        float(s.get("capacity") or 0),
+                        s.get("lat"),
+                        s.get("lng"),
+                        str(s.get("owner") or ""),
+                        str(s.get("access") or ""),
+                        str(s.get("state") or "在管"),
+                        str(s.get("date") or ""),
+                        str(s.get("contact") or ""),
+                        str(s.get("phone") or ""),
+                        str(s.get("address") or ""),
+                        str(svc.get("start") or ""),
+                        str(svc.get("end") or ""),
+                        str(svc.get("source") or ""),
+                    ),
+                )
+                for eq_idx, eq in enumerate(s.get("equipment") or []):
+                    ser = str(eq.get("serial") or "").strip()
+                    if ser:
+                        conn.execute(
+                            "INSERT INTO site_equipment (site_id, idx, model, serial, warranty) VALUES (?, ?, ?, ?, ?)",
+                            (sid, eq_idx, str(eq.get("model") or ""), ser, str(eq.get("warranty") or "")),
+                        )
+        else:
+            for item in entries:
+                sid = str(item.get("id") or "")
+                if not conn.execute("SELECT 1 FROM sites WHERE id=?", (sid,)).fetchone():
+                    raise ApiError(404, "site_not_found", f"站点 {sid} 不存在。")
+                owner = str(item.get("owner") or "").strip()
+                cycle = item.get("cycle")
+                if owner:
+                    conn.execute("UPDATE sites SET owner=? WHERE id=?", (owner, sid))
+                if isinstance(cycle, int) and cycle > 0:
+                    conn.execute("UPDATE plans SET cycle=? WHERE site_id=? AND active=1", (cycle, sid))
+        rev = store.bump_revision(conn)
+        return {"count": len(entries), "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/sites/<site_id>/equipment")
+def add_equipment(site_id):
+    def _handle(conn, _user, body):
+        if not conn.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+            raise ApiError(404, "not_found", "站点不存在。")
+        model = str(body.get("model") or "").strip()[:80]
+        serial = str(body.get("serial") or "").strip()[:80]
+        warranty = str(body.get("warranty") or "").strip()
+        if not model or not serial:
+            raise ApiError(400, "invalid_equipment", "请填写设备型号和序列号。")
+        if warranty and not store.valid_date(warranty):
+            raise ApiError(400, "invalid_date", "质保到期日期格式无效。")
+        if conn.execute("SELECT 1 FROM site_equipment WHERE serial=?", (serial,)).fetchone():
+            raise ApiError(409, "duplicate_serial", "设备序列号已登记。")
+        max_idx = conn.execute(
+            "SELECT COALESCE(MAX(idx), -1) FROM site_equipment WHERE site_id=?", (site_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO site_equipment (site_id, idx, model, serial, warranty) VALUES (?, ?, ?, ?, ?)",
+            (site_id, int(max_idx) + 1, model, serial, warranty),
+        )
+        rev = store.bump_revision(conn)
+        return {"ok": True, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/sites/<site_id>/equipment/<int:idx>")
+def update_or_replace_equipment(site_id, idx):
+    def _handle(conn, _user, body):
+        rows = conn.execute(
+            "SELECT id, idx, model, serial, warranty FROM site_equipment WHERE site_id=? ORDER BY idx ASC, id ASC",
+            (site_id,),
+        ).fetchall()
+        if not (0 <= idx < len(rows)):
+            raise ApiError(404, "not_found", "设备记录不存在。")
+        target = rows[idx]
+        model = str(body.get("model") or "").strip()[:80]
+        serial = str(body.get("serial") or "").strip()[:80]
+        warranty = str(body.get("warranty") or "").strip()
+        if not model or not serial:
+            raise ApiError(400, "invalid_equipment", "请填写设备型号和序列号。")
+        if warranty and not store.valid_date(warranty):
+            raise ApiError(400, "invalid_date", "质保到期日期格式无效。")
+        dup = conn.execute(
+            "SELECT id FROM site_equipment WHERE serial=? AND id!=?", (serial, target["id"])
+        ).fetchone()
+        if dup:
+            raise ApiError(409, "duplicate_serial", "设备序列号已登记。")
+        if body.get("replacement"):
+            date = str(body.get("date") or "").strip()
+            ticket_id = str(body.get("ticketId") or "").strip()
+            notes = str(body.get("notes") or "").strip()[:500]
+            if not store.valid_date(date) or date > store.today_bangkok():
+                raise ApiError(400, "invalid_date", "更换日期不能晚于今天。")
+            if ticket_id:
+                tk = conn.execute("SELECT site_id FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+                if not tk or tk["site_id"] != site_id:
+                    raise ApiError(400, "invalid_ticket", "关联工单必须属于该站点。")
+            rp_id = store.next_entity_id(conn, "equipment_replacements", "RP-")
+            conn.execute(
+                """
+                INSERT INTO equipment_replacements (
+                    id, seq, site_id, model, serial, warranty, old_serial, notes, date, ticket_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rp_id,
+                    store.next_seq(conn, "equipment_replacements"),
+                    site_id,
+                    model,
+                    serial,
+                    warranty,
+                    target["serial"],
+                    notes,
+                    date,
+                    ticket_id,
+                ),
+            )
+        conn.execute(
+            "UPDATE site_equipment SET model=?, serial=?, warranty=? WHERE id=?",
+            (model, serial, warranty, target["id"]),
+        )
+        rev = store.bump_revision(conn)
+        return {"ok": True, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/parts")
+def create_part_usage():
+    def _handle(conn, _user, body):
+        site_id = str(body.get("siteId") or "").strip()
+        if not conn.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+            raise ApiError(400, "invalid_site", "请选择有效的站点编号。")
+        name = str(body.get("name") or "").strip()[:80]
+        unit = str(body.get("unit") or "").strip()[:16]
+        date = str(body.get("date") or store.today_bangkok()).strip()
+        actor = str(body.get("actor") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:500]
+        ticket_id = str(body.get("ticketId") or "").strip()
+        try:
+            amount = float(body.get("amount") or 1)
+        except (TypeError, ValueError):
+            amount = 0.0
+        if not name or not unit or amount <= 0 or not store.valid_date(date):
+            raise ApiError(400, "invalid_part", "请填写有效的备件名称、数量、单位和日期。")
+        if ticket_id:
+            tk = conn.execute("SELECT site_id FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+            if not tk or tk["site_id"] != site_id:
+                raise ApiError(400, "invalid_ticket", "关联工单必须属于该站点。")
+        part_id = store.next_entity_id(conn, "parts", "PT-")
+        conn.execute(
+            """
+            INSERT INTO parts (id, seq, date, site_id, ticket_id, name, amount, unit, actor, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (part_id, store.next_seq(conn, "parts"), date, site_id, ticket_id, name, amount, unit, actor, notes),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": part_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+# ---- Construction Survey, Stages & Handoff APIs ----
+
+
+@app.post(PREFIX + "api/construction/survey")
+def save_construction_survey():
+    def _handle(conn, _user, body):
+        site_id = str(body.get("siteId") or "").strip()
+        name = str(body.get("name") or "").strip()[:80]
+        contact = str(body.get("contact") or "").strip()[:45]
+        region = str(body.get("region") or "").strip()[:40]
+        meter = str(body.get("meter") or "").strip()[:45]
+        date = str(body.get("date") or "").strip()
+        install_date = str(body.get("installDate") or "").strip()
+        team = str(body.get("team") or "").strip()[:40]
+        kit_id = str(body.get("kitId") or "house-6").strip()
+        notes = str(body.get("notes") or "").strip()[:1000]
+        address = str(body.get("address") or "").strip()[:160]
+        access = str(body.get("access") or "").strip()[:160]
+        docs = body.get("docs") if isinstance(body.get("docs"), dict) else {}
+        doc_photos = body.get("docPhotos") if isinstance(body.get("docPhotos"), dict) else {}
+
+        if not name or not contact or not region or not meter:
+            raise ApiError(400, "invalid_survey", "请输入站点、区域、住户姓名和电表号。")
+        if not store.valid_date(date) or (install_date and not store.valid_date(install_date)):
+            raise ApiError(400, "invalid_date", "请填写有效日期。")
+        lat, lng = _validate_lat_lng(body.get("lat"), body.get("lng"))
+        if lat is None:
+            raise ApiError(400, "invalid_coords", "请填写有效的经纬度。")
+
+        id_doc_vals = [doc_photos.get("idCopy"), doc_photos.get("householdCopy")]
+        if store.has_inline_image(id_doc_vals):
+            raise ApiError(400, "inline_id_doc_forbidden", "身份证/户口本敏感证件照片必须通过受控附件接口上传。")
+
+        existing_job = (
+            conn.execute("SELECT * FROM construction_jobs WHERE site_id=?", (site_id,)).fetchone()
+            if site_id
+            else None
+        )
+        existing_site = (
+            conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone() if site_id else None
+        )
+        if site_id and (not existing_job or not existing_site):
+            raise ApiError(404, "not_found", "勘查建档记录不存在。")
+
+        existing_doc_photos = json.loads(existing_job["survey_doc_photos_json"] or "{}") if existing_job else {}
+        existing_id_doc_pids = set()
+        for k in ("idCopy", "householdCopy"):
+            existing_id_doc_pids.update(store._extract_photo_ids_from_value(existing_doc_photos.get(k)))
+        existing_other_pids = set()
+        for k, v in existing_doc_photos.items():
+            if k not in ("idCopy", "householdCopy"):
+                existing_other_pids.update(store._extract_photo_ids_from_value(v))
+
+        new_id_doc_pids = set()
+        for k in ("idCopy", "householdCopy"):
+            new_id_doc_pids.update(store._extract_photo_ids_from_value(doc_photos.get(k)))
+        new_other_pids = set()
+        for k, v in doc_photos.items():
+            if k not in ("idCopy", "householdCopy"):
+                new_other_pids.update(store._extract_photo_ids_from_value(v))
+
+        err_id = store.check_photo_refs(conn, new_id_doc_pids - existing_id_doc_pids, required_scope="id_doc")
+        if err_id:
+            raise ApiError(err_id[0], err_id[1]["error"], err_id[1]["message"], err_id[1])
+        store.promote_id_doc_photos(conn, existing_id_doc_pids)
+        err_other = store.check_photo_refs(conn, new_other_pids - existing_other_pids)
+        if err_other:
+            raise ApiError(err_other[0], err_other[1]["error"], err_other[1]["message"], err_other[1])
+
+        issued = bool(
+            existing_job and conn.execute("SELECT 1 FROM stock_move_sites WHERE site_id=?", (site_id,)).fetchone()
+        )
+        effective_kit_id = existing_job["kit_id"] if issued else kit_id
+        kit = store.DEMO_KITS.get(effective_kit_id)
+        if not kit:
+            raise ApiError(400, "invalid_kit", "请选择有效的物料套件。")
+
+        clean_docs = {
+            k: bool(docs.get(k))
+            for k in ("idCopy", "householdCopy", "frontPhoto", "doorPhoto")
+        }
+        clean_doc_photos = {
+            str(k): str(v)
+            for k, v in doc_photos.items()
+            if k in {"idCopy", "householdCopy", "frontPhoto", "doorPhoto"} and isinstance(v, str) and v
+        }
+
+        if existing_job and existing_site:
+            conn.execute(
+                """
+                UPDATE sites
+                SET name=?, contact=?, region=?, lat=?, lng=?, capacity=?, address=?, access=?
+                WHERE id=?
+                """,
+                (name, contact, region, lat, lng, kit["capacity"], address, access, site_id),
+            )
+            conn.execute(
+                """
+                UPDATE construction_jobs
+                SET team=?, install_date=?, kit_id=?, survey_meter=?, survey_date=?,
+                    survey_notes=?, survey_docs_json=?, survey_doc_photos_json=?
+                WHERE site_id=?
+                """,
+                (
+                    team,
+                    install_date,
+                    effective_kit_id,
+                    meter,
+                    date,
+                    notes,
+                    json.dumps(clean_docs, ensure_ascii=False),
+                    json.dumps(clean_doc_photos, ensure_ascii=False),
+                    site_id,
+                ),
+            )
+            saved_id = site_id
+        else:
+            saved_id = store.next_entity_id(conn, "sites", "PV-", 0, 4)
+            conn.execute(
+                """
+                INSERT INTO sites (
+                    id, seq, name, region, type, capacity, lat, lng, owner, access, state,
+                    date, contact, phone, address, service_start, service_end, service_source
+                ) VALUES (?, ?, ?, ?, '农户屋顶', ?, ?, ?, '', ?, '待移交', '', ?, '', ?, '', '', '')
+                """,
+                (
+                    saved_id,
+                    store.next_seq(conn, "sites"),
+                    name,
+                    region,
+                    kit["capacity"],
+                    lat,
+                    lng,
+                    access,
+                    contact,
+                    address,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO construction_jobs (
+                    site_id, seq, stage, team, install_date, kit_id,
+                    survey_meter, survey_date, survey_notes, survey_docs_json, survey_doc_photos_json,
+                    handoff_date, handoff_owner
+                ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', '')
+                """,
+                (
+                    saved_id,
+                    store.next_seq(conn, "construction_jobs"),
+                    team,
+                    install_date,
+                    effective_kit_id,
+                    meter,
+                    date,
+                    notes,
+                    json.dumps(clean_docs, ensure_ascii=False),
+                    json.dumps(clean_doc_photos, ensure_ascii=False),
+                ),
+            )
+        rev = store.bump_revision(conn)
+        return {"siteId": saved_id, "revision": rev}, 200 if existing_job else 201
+
+    return run_write_tx(_handle)
+
+
+@app.put(PREFIX + "api/construction/<site_id>/stages/<int:stage_index>")
+def save_construction_stage(site_id, stage_index):
+    def _handle(conn, _user, body):
+        if not (0 <= stage_index <= 5):
+            raise ApiError(400, "invalid_stage", "无效的施工阶段。")
+        job = conn.execute("SELECT * FROM construction_jobs WHERE site_id=?", (site_id,)).fetchone()
+        if not job:
+            raise ApiError(404, "not_found", "施工档案不存在。")
+        advance = stage_index > int(job["stage"])
+        if advance and int(job["stage"]) != stage_index - 1:
+            raise ApiError(409, "stage_conflict", "施工阶段已更新，请刷新后重试。")
+
+        date = str(body.get("date") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:1600]
+        author = str(body.get("author") or "").strip()
+        photos = body.get("photos") if isinstance(body.get("photos"), list) else []
+        evidence = body.get("evidence") if isinstance(body.get("evidence"), list) else []
+        evidence_photos = body.get("evidencePhotos") if isinstance(body.get("evidencePhotos"), dict) else {}
+        sample = bool(body.get("sample"))
+        if not notes or not store.valid_date(date) or date > store.today_bangkok():
+            raise ApiError(400, "invalid_stage_entry", "请填写说明和实际记录日期。")
+
+        existing_entry = conn.execute(
+            "SELECT photos_json, evidence_photos_json FROM construction_stage_entries WHERE site_id=? AND stage=?",
+            (site_id, stage_index),
+        ).fetchone()
+        old_pids = set()
+        if existing_entry:
+            old_pids.update(store._extract_photo_ids_from_value(json.loads(existing_entry["photos_json"] or "[]")))
+            old_pids.update(
+                store._extract_photo_ids_from_value(json.loads(existing_entry["evidence_photos_json"] or "{}"))
+            )
+        new_pids = store._extract_photo_ids_from_value(photos) | store._extract_photo_ids_from_value(evidence_photos)
+        err_photos = store.check_photo_refs(conn, new_pids - old_pids)
+        if err_photos:
+            raise ApiError(err_photos[0], err_photos[1]["error"], err_photos[1]["message"], err_photos[1])
+
+        clean_ev_photos = {
+            str(k): [str(p) for p in v if isinstance(p, str)]
+            for k, v in evidence_photos.items()
+            if isinstance(v, list) and len(v) > 0
+        }
+        updated_str = store.today_bangkok() if existing_entry else ""
+        conn.execute(
+            """
+            INSERT INTO construction_stage_entries (
+                site_id, stage, date, author, notes, photos_json,
+                evidence_json, evidence_photos_json, sample, updated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(site_id, stage) DO UPDATE SET
+                date=excluded.date,
+                author=excluded.author,
+                notes=excluded.notes,
+                photos_json=excluded.photos_json,
+                evidence_json=excluded.evidence_json,
+                evidence_photos_json=excluded.evidence_photos_json,
+                sample=excluded.sample,
+                updated=excluded.updated
+            """,
+            (
+                site_id,
+                stage_index,
+                date,
+                author,
+                notes,
+                json.dumps([str(p) for p in photos if isinstance(p, str)], ensure_ascii=False),
+                json.dumps([str(ev) for ev in evidence if isinstance(ev, str)], ensure_ascii=False),
+                json.dumps(clean_ev_photos, ensure_ascii=False),
+                1 if sample else 0,
+                updated_str,
+            ),
+        )
+        if advance:
+            conn.execute("UPDATE construction_jobs SET stage=? WHERE site_id=?", (stage_index, site_id))
+        if stage_index == 2:
+            conn.execute("UPDATE sites SET date=? WHERE id=?", (date, site_id))
+        rev = store.bump_revision(conn)
+        return {"ok": True, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/construction/<site_id>/handoff")
+def handoff_construction(site_id):
+    def _handle(conn, _user, body):
+        job = conn.execute("SELECT * FROM construction_jobs WHERE site_id=?", (site_id,)).fetchone()
+        if not job:
+            raise ApiError(404, "not_found", "施工档案不存在。")
+        if int(job["stage"]) != 5 or job["handoff_date"]:
+            raise ApiError(409, "handoff_conflict", "当前站点已移交，或并网阶段已变化。")
+        date = str(body.get("date") or "").strip()
+        owner = str(body.get("owner") or "").strip()
+        approved_row = conn.execute(
+            "SELECT date FROM construction_stage_entries WHERE site_id=? AND stage=5", (site_id,)
+        ).fetchone()
+        approved = approved_row["date"] if approved_row else ""
+        if not store.valid_date(date) or (approved and date < approved) or date > store.today_bangkok():
+            raise ApiError(400, "invalid_date", "移交日期需在并网通过日与今天之间。")
+        if not owner:
+            raise ApiError(400, "invalid_owner", "请选择运维负责人。")
+        svc = store.make_service(date, "施工移交")
+        conn.execute(
+            "UPDATE construction_jobs SET handoff_date=?, handoff_owner=? WHERE site_id=?",
+            (date, owner, site_id),
+        )
+        conn.execute(
+            "UPDATE sites SET state='在管', owner=?, service_start=?, service_end=?, service_source=? WHERE id=?",
+            (owner, svc["start"], svc["end"], svc["source"], site_id),
+        )
+        rev = store.bump_revision(conn)
+        return {"ok": True, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+# ---- Tickets, Plans & Templates APIs ----
+
+
+def _resolve_display_name(conn, person_ref: str) -> str:
+    if not person_ref:
+        return ""
+    row = conn.execute(
+        "SELECT display_name, username FROM users WHERE username=?", (person_ref,)
+    ).fetchone()
+    if row:
+        return row["display_name"] or row["username"]
+    return person_ref
+
+
+def _advance_plan_if_due(conn, ticket_row, today_str: str):
+    plan_id = ticket_row["plan_id"]
+    occ = ticket_row["occurrence"]
+    if not plan_id or not occ:
+        return
+    plan = conn.execute("SELECT id, date, mode, cycle FROM plans WHERE id=?", (plan_id,)).fetchone()
+    if plan and plan["date"] == occ:
+        base_date = occ if plan["mode"] == "固定周期" else today_str
+        next_due = store.day_shift(base_date, int(plan["cycle"]))
+        conn.execute("UPDATE plans SET date=? WHERE id=?", (next_due, plan_id))
+
+
+@app.post(PREFIX + "api/tickets")
+def create_ticket():
+    def _handle(conn, _user, body):
+        site_id = str(body.get("siteId") or "").strip()
+        site = conn.execute("SELECT id, state FROM sites WHERE id=?", (site_id,)).fetchone()
+        if not site:
+            raise ApiError(400, "invalid_site", "请选择有效的站点编号。")
+        if site["state"] != "在管":
+            raise ApiError(409, "site_inactive", "该站点已暂停或终止服务。恢复在管后可新建工单。")
+        title = str(body.get("title") or "").strip()[:100]
+        description = str(body.get("description") or "").strip()[:1200]
+        if not title or not description:
+            raise ApiError(400, "invalid_ticket", "工单标题和作业描述不能为空。")
+        owner = str(body.get("owner") or "").strip()
+        tk_type = str(body.get("type") or "故障维修").strip()
+        priority = str(body.get("priority") or "普通").strip()
+        due = str(body.get("due") or store.today_bangkok()).strip()
+        source = str(body.get("source") or "人工登记").strip()
+        parent_id = str(body.get("parentId") or "").strip()
+        review = bool(body.get("review")) or priority == "紧急"
+        checks = list(store.DEFAULT_CHECKS) if tk_type == "定期巡检" else []
+        tk_id = store.next_entity_id(conn, "tickets", "WO-", 1048)
+        now_str = store.now_iso()
+        log_entries = [{"label": f"建立工单 · {source}", "at": now_str}]
+        status = "assigned" if owner else "new"
+        conn.execute(
+            """
+            INSERT INTO tickets (
+                id, seq, site_id, title, type, priority, status, resume_status,
+                owner, due, description, created, source, checks_json, results_json,
+                photos_json, review, log_json, notes, completed, parent, plan_id,
+                occurrence, followup_needed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, '', '', ?, '', '', 0)
+            """,
+            (
+                tk_id,
+                store.next_seq(conn, "tickets"),
+                site_id,
+                title,
+                tk_type,
+                priority,
+                status,
+                owner,
+                due,
+                description,
+                store.today_bangkok(),
+                source,
+                json.dumps(checks, ensure_ascii=False),
+                1 if review else 0,
+                json.dumps(log_entries, ensure_ascii=False),
+                parent_id,
+            ),
+        )
+        if parent_id:
+            parent_row = conn.execute("SELECT log_json FROM tickets WHERE id=?", (parent_id,)).fetchone()
+            if parent_row:
+                p_logs = json.loads(parent_row["log_json"] or "[]")
+                p_logs.insert(0, {"label": f"已建立关联维修工单 {tk_id}", "at": now_str})
+                conn.execute(
+                    "UPDATE tickets SET log_json=? WHERE id=?",
+                    (json.dumps(p_logs, ensure_ascii=False), parent_id),
+                )
+        rev = store.bump_revision(conn)
+        return {"id": tk_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/tickets/assign")
+def assign_tickets():
+    def _handle(conn, _user, body):
+        ticket_ids = body.get("ticketIds")
+        owner = str(body.get("owner") or "").strip()
+        due = str(body.get("due") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:500]
+        if not isinstance(ticket_ids, list) or not ticket_ids or not owner or not store.valid_date(due):
+            raise ApiError(400, "invalid_assign", "请选择工单、执行人和有效计划日期。")
+        next_name = _resolve_display_name(conn, owner)
+        now_str = store.now_iso()
+        updated_count = 0
+        for tid in ticket_ids:
+            tk = conn.execute("SELECT * FROM tickets WHERE id=?", (str(tid),)).fetchone()
+            if not tk or tk["status"] not in {"new", "assigned", "working", "paused"}:
+                continue
+            prev_name = _resolve_display_name(conn, tk["owner"])
+            prefix = f"转派 {prev_name} → " if tk["owner"] and tk["owner"] != owner else "安排 "
+            due_suffix = f"（原计划 {tk['due']}）" if tk["due"] and tk["due"] != due else ""
+            note_suffix = f" · {notes}" if notes else ""
+            logs = json.loads(tk["log_json"] or "[]")
+            logs.insert(0, {"label": f"{prefix}{next_name} · {due}{due_suffix}{note_suffix}", "at": now_str})
+            next_status = "assigned" if tk["status"] == "new" else tk["status"]
+            conn.execute(
+                "UPDATE tickets SET owner=?, due=?, status=?, log_json=? WHERE id=?",
+                (owner, due, next_status, json.dumps(logs, ensure_ascii=False), tk["id"]),
+            )
+            updated_count += 1
+        rev = store.bump_revision(conn)
+        return {"updated": updated_count, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/tickets/<ticket_id>/transition")
+def transition_ticket(ticket_id):
+    def _handle(conn, _user, body):
+        tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not tk:
+            raise ApiError(404, "not_found", "工单不存在。")
+        target = str(body.get("target") or "").strip()
+        reason = str(body.get("reason") or "").strip()[:500]
+        if target not in store.VALID_TICKET_STATUSES:
+            raise ApiError(400, "invalid_status", "无效的工单状态。")
+        allowed = {"assigned": {"working"}, "review": {"done"}, "paused": {"new", "assigned", "working"}}
+        if not reason and target not in allowed.get(tk["status"], set()):
+            raise ApiError(409, "invalid_transition", "当前工单状态已变化，请刷新后重试。")
+
+        status_was = tk["status"]
+        resume_status = status_was if target == "paused" else tk["resume_status"]
+        today_str = store.today_bangkok()
+        completed = tk["completed"]
+        if target == "done":
+            completed = today_str
+            _advance_plan_if_due(conn, tk, today_str)
+        elif status_was == "done":
+            completed = ""
+
+        logs = json.loads(tk["log_json"] or "[]")
+        label = f"{store.STATUS_LABELS.get(status_was, status_was)} → {store.STATUS_LABELS.get(target, target)}"
+        if reason:
+            label += f" · {reason}"
+        logs.insert(0, {"label": label, "at": store.now_iso()})
+        conn.execute(
+            "UPDATE tickets SET status=?, resume_status=?, completed=?, log_json=? WHERE id=?",
+            (target, resume_status, completed, json.dumps(logs, ensure_ascii=False), ticket_id),
+        )
+        rev = store.bump_revision(conn)
+        return {"ok": True, "status": target, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/tickets/<ticket_id>/work")
+def submit_ticket_work(ticket_id):
+    def _handle(conn, _user, body):
+        tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+        if not tk:
+            raise ApiError(404, "not_found", "工单不存在。")
+        if tk["status"] != "working":
+            raise ApiError(409, "invalid_status", "当前工单状态已变化，请刷新后重试。")
+        notes = str(body.get("notes") or "").strip()[:1200]
+        photos = body.get("photos") if isinstance(body.get("photos"), list) else []
+        results = body.get("results") if isinstance(body.get("results"), list) else []
+        followup = bool(body.get("alertFollowup"))
+        checks = json.loads(tk["checks_json"] or "[]")
+        if checks and (len(results) != len(checks) or any(r not in {"正常", "异常", "不适用"} for r in results)):
+            raise ApiError(400, "invalid_checks", "请完成所有检查项的确认。")
+        if not notes:
+            raise ApiError(400, "invalid_notes", "请填写发现的问题与处理结果。")
+
+        old_pids = store._extract_photo_ids_from_value(json.loads(tk["photos_json"] or "[]"))
+        new_pids = store._extract_photo_ids_from_value(photos)
+        err_photos = store.check_photo_refs(conn, new_pids - old_pids)
+        if err_photos:
+            raise ApiError(err_photos[0], err_photos[1]["error"], err_photos[1]["message"], err_photos[1])
+
+        target = "review" if tk["review"] else "done"
+        today_str = store.today_bangkok()
+        completed = tk["completed"]
+        if target == "done":
+            completed = today_str
+            _advance_plan_if_due(conn, tk, today_str)
+
+        logs = json.loads(tk["log_json"] or "[]")
+        logs.insert(
+            0,
+            {
+                "label": f"{store.STATUS_LABELS.get(tk['status'], tk['status'])} → {store.STATUS_LABELS[target]} · 已提交现场记录",
+                "at": store.now_iso(),
+            },
+        )
+        conn.execute(
+            """
+            UPDATE tickets
+            SET status=?, notes=?, photos_json=?, results_json=?, completed=?,
+                followup_needed=?, log_json=?
+            WHERE id=?
+            """,
+            (
+                target,
+                notes,
+                json.dumps([str(p) for p in photos if isinstance(p, str)], ensure_ascii=False),
+                json.dumps(results, ensure_ascii=False) if checks else None,
+                completed,
+                1 if followup else int(tk["followup_needed"] or 0),
+                json.dumps(logs, ensure_ascii=False),
+                ticket_id,
+            ),
+        )
+        rev = store.bump_revision(conn)
+        return {"ok": True, "status": target, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/plans")
+def create_plan():
+    def _handle(conn, _user, body):
+        site_id = str(body.get("siteId") or "").strip()
+        if not conn.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+            raise ApiError(400, "invalid_site", "请选择有效的站点编号。")
+        name = str(body.get("name") or "").strip()[:80]
+        if not name:
+            raise ApiError(400, "invalid_plan", "请输入计划名称。")
+        template = str(body.get("template") or "TP-01").strip()
+        mode = str(body.get("mode") or "固定周期").strip()
+        date = str(body.get("date") or store.today_bangkok()).strip()
+        owner = str(body.get("owner") or "").strip()
+        active = bool(body.get("active", True))
+        try:
+            cycle = int(body.get("cycle") or 90)
+        except (TypeError, ValueError):
+            cycle = 90
+        if cycle < 1 or not store.valid_date(date):
+            raise ApiError(400, "invalid_plan", "请填写有效的周期和日期。")
+        plan_id = store.next_entity_id(conn, "plans", "PL-")
+        conn.execute(
+            """
+            INSERT INTO plans (id, seq, site_id, name, cycle, mode, date, owner, template, active, linked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (plan_id, store.next_seq(conn, "plans"), site_id, name, cycle, mode, date, owner, template, 1 if active else 0),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": plan_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/plans/<plan_id>")
+def update_plan(plan_id):
+    def _handle(conn, _user, body):
+        plan = conn.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if not plan:
+            raise ApiError(404, "not_found", "巡检计划不存在。")
+        site_id = str(body.get("siteId") if "siteId" in body else plan["site_id"]).strip()
+        if not conn.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+            raise ApiError(400, "invalid_site", "请选择有效的站点编号。")
+        name = str(body.get("name") if "name" in body else plan["name"]).strip()[:80]
+        date = str(body.get("date") if "date" in body else plan["date"]).strip()
+        if not name or not store.valid_date(date):
+            raise ApiError(400, "invalid_plan", "请填写有效的名称与日期。")
+        if date != plan["date"] or site_id != plan["site_id"]:
+            open_tk = conn.execute(
+                """
+                SELECT 1 FROM tickets
+                WHERE plan_id=? AND occurrence=? AND status NOT IN ('done', 'cancelled')
+                """,
+                (plan_id, plan["date"]),
+            ).fetchone()
+            if open_tk:
+                raise ApiError(409, "open_ticket_exists", "本期已生成未结工单。请先结案，再修改站点或下次应做日期。")
+        conn.execute(
+            """
+            UPDATE plans SET site_id=?, name=?, template=?, mode=?, cycle=?, date=?, owner=?, active=?
+            WHERE id=?
+            """,
+            (
+                site_id,
+                name,
+                str(body.get("template") if "template" in body else plan["template"]).strip(),
+                str(body.get("mode") if "mode" in body else plan["mode"]).strip(),
+                int(body.get("cycle") if "cycle" in body else plan["cycle"]),
+                date,
+                str(body.get("owner") if "owner" in body else plan["owner"]).strip(),
+                1 if body.get("active", bool(plan["active"])) else 0,
+                plan_id,
+            ),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": plan_id, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/plans/generate")
+def generate_due_plans():
+    def _handle(conn, _user, _body):
+        horizon = store.day_shift(store.today_bangkok(), 14)
+        today_str = store.today_bangkok()
+        now_str = store.now_iso()
+        candidates = conn.execute(
+            """
+            SELECT p.*
+            FROM plans p
+            JOIN sites s ON s.id = p.site_id
+            WHERE p.active=1 AND p.date <= ? AND s.state='在管'
+              AND NOT EXISTS (
+                  SELECT 1 FROM tickets t WHERE t.plan_id = p.id AND t.occurrence = p.date
+              )
+            ORDER BY p.seq DESC
+            """,
+            (horizon,),
+        ).fetchall()
+        created = 0
+        for plan in candidates:
+            tpl = conn.execute(
+                "SELECT type, items_json FROM inspection_templates WHERE id=?", (plan["template"],)
+            ).fetchone()
+            tk_id = store.next_entity_id(conn, "tickets", "WO-", 1048)
+            checks_json = tpl["items_json"] if tpl else json.dumps(store.DEFAULT_CHECKS, ensure_ascii=False)
+            tk_type = tpl["type"] if tpl else "定期巡检"
+            status = "assigned" if plan["owner"] else "new"
+            conn.execute(
+                """
+                INSERT INTO tickets (
+                    id, seq, site_id, title, type, priority, status, resume_status,
+                    owner, due, description, created, source, checks_json, results_json,
+                    photos_json, review, log_json, notes, completed, parent, plan_id,
+                    occurrence, followup_needed
+                ) VALUES (?, ?, ?, ?, ?, '普通', ?, '', ?, ?, ?, ?, '巡检计划', ?, NULL, '[]', 0, ?, '', '', '', ?, ?, 0)
+                """,
+                (
+                    tk_id,
+                    store.next_seq(conn, "tickets"),
+                    plan["site_id"],
+                    plan["name"],
+                    tk_type,
+                    status,
+                    plan["owner"],
+                    plan["date"],
+                    f"由{plan['mode']}计划生成，请按清单记录现场结果。",
+                    today_str,
+                    checks_json,
+                    json.dumps([{"label": "建立工单 · 巡检计划", "at": now_str}], ensure_ascii=False),
+                    plan["id"],
+                    plan["date"],
+                ),
+            )
+            created += 1
+        if created > 0:
+            rev = store.bump_revision(conn)
+        else:
+            _init, rev = store.get_meta_status(conn)
+        return {"created": created, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/templates")
+def create_template():
+    def _handle(conn, _user, body):
+        name = str(body.get("name") or "").strip()[:80]
+        tk_type = str(body.get("type") or "定期巡检").strip()
+        items = body.get("items") if isinstance(body.get("items"), list) else []
+        clean_items = [str(x).strip() for x in items if str(x).strip()]
+        if not name or not (1 <= len(clean_items) <= 20):
+            raise ApiError(400, "invalid_template", "请填写名称和 1 至 20 项检查内容。")
+        tpl_id = store.next_entity_id(conn, "inspection_templates", "TP-")
+        conn.execute(
+            "INSERT INTO inspection_templates (id, seq, name, type, items_json) VALUES (?, ?, ?, ?, ?)",
+            (tpl_id, store.next_seq(conn, "inspection_templates"), name, tk_type, json.dumps(clean_items, ensure_ascii=False)),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": tpl_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/templates/<template_id>")
+def update_template(template_id):
+    def _handle(conn, _user, body):
+        if not conn.execute("SELECT 1 FROM inspection_templates WHERE id=?", (template_id,)).fetchone():
+            raise ApiError(404, "not_found", "巡检模板不存在。")
+        name = str(body.get("name") or "").strip()[:80]
+        tk_type = str(body.get("type") or "定期巡检").strip()
+        items = body.get("items") if isinstance(body.get("items"), list) else []
+        clean_items = [str(x).strip() for x in items if str(x).strip()]
+        if not name or not (1 <= len(clean_items) <= 20):
+            raise ApiError(400, "invalid_template", "请填写名称和 1 至 20 项检查内容。")
+        conn.execute(
+            "UPDATE inspection_templates SET name=?, type=?, items_json=? WHERE id=?",
+            (name, tk_type, json.dumps(clean_items, ensure_ascii=False), template_id),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": template_id, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+# ---- Warehouse SKUs & Stock Moves APIs ----
+
+
+@app.post(PREFIX + "api/skus")
+def create_sku():
+    def _handle(conn, _user, body):
+        sku_id = str(body.get("id") or "").strip().upper()
+        model = str(body.get("model") or "").strip()[:60]
+        unit = str(body.get("unit") or "").strip()[:10]
+        min_qty = body.get("min")
+        if not SKU_PATTERN.fullmatch(sku_id) or not model or not unit or not isinstance(min_qty, int) or min_qty < 0:
+            raise ApiError(400, "invalid_sku", "请填写有效的编码、型号、单位和库存下限。")
+        if conn.execute("SELECT 1 FROM skus WHERE id=?", (sku_id,)).fetchone():
+            raise ApiError(409, "duplicate_sku", "此物料编码已存在。")
+        conn.execute(
+            "INSERT INTO skus (id, seq, model, unit, min_qty) VALUES (?, ?, ?, ?, ?)",
+            (sku_id, store.next_seq(conn, "skus"), model, unit, min_qty),
+        )
+        rev = store.bump_revision(conn)
+        return {"id": sku_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.patch(PREFIX + "api/skus/<sku_id>")
+def update_sku(sku_id):
+    def _handle(conn, _user, body):
+        key = sku_id.strip().upper()
+        existing = conn.execute("SELECT * FROM skus WHERE id=?", (key,)).fetchone()
+        if not existing:
+            raise ApiError(404, "not_found", "物料型号不存在。")
+        model = str(body.get("model") or "").strip()[:60]
+        unit = str(body.get("unit") or "").strip()[:10]
+        min_qty = body.get("min")
+        if not model or not unit or not isinstance(min_qty, int) or min_qty < 0:
+            raise ApiError(400, "invalid_sku", "请填写有效的型号、单位和库存下限。")
+        if unit != existing["unit"] and conn.execute("SELECT 1 FROM stock_move_lines WHERE sku_id=?", (key,)).fetchone():
+            raise ApiError(409, "sku_in_use", "该型号已有流水，计量单位须继续沿用。")
+        conn.execute("UPDATE skus SET model=?, unit=?, min_qty=? WHERE id=?", (model, unit, min_qty, key))
+        rev = store.bump_revision(conn)
+        return {"id": key, "revision": rev}, 200
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/stock-moves/receive")
+def receive_stock():
+    def _handle(conn, _user, body):
+        sku_id = str(body.get("sku") or "").strip().upper()
+        qty = body.get("qty")
+        date = str(body.get("date") or "").strip()
+        operator = str(body.get("operator") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:400]
+        if not isinstance(qty, int) or qty <= 0 or not store.valid_date(date) or date > store.today_bangkok():
+            raise ApiError(400, "invalid_receive", "请填写有效的进货日期和数量。")
+        if not conn.execute("SELECT 1 FROM skus WHERE id=?", (sku_id,)).fetchone():
+            raise ApiError(404, "invalid_sku", "该型号不可用。")
+        move_id = store.next_entity_id(conn, "stock_moves", "MV-")
+        conn.execute(
+            """
+            INSERT INTO stock_moves (id, seq, date, install_date, created_at, type, operator, team, notes)
+            VALUES (?, ?, ?, '', ?, '入库', ?, '', ?)
+            """,
+            (move_id, store.next_seq(conn, "stock_moves"), date, store.now_iso(), operator, notes),
+        )
+        conn.execute("INSERT INTO stock_move_lines (move_id, sku_id, qty) VALUES (?, ?, ?)", (move_id, sku_id, qty))
+        rev = store.bump_revision(conn)
+        return {"id": move_id, "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+@app.post(PREFIX + "api/stock-moves/issue")
+def issue_stock():
+    def _handle(conn, _user, body):
+        install_date = str(body.get("installDate") or "").strip()
+        out_date = str(body.get("date") or "").strip()
+        team = str(body.get("team") or "").strip()
+        operator = str(body.get("operator") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:400]
+        expected_sites = body.get("expectedSiteIds")
+        if not store.valid_date(install_date) or not store.valid_date(out_date) or out_date > store.today_bangkok():
+            raise ApiError(400, "invalid_issue", "请填写有效的实际出库日期。")
+
+        rows = conn.execute(
+            """
+            SELECT cj.site_id, cj.kit_id
+            FROM construction_jobs cj
+            WHERE cj.install_date=?
+              AND (? = '' OR cj.team=?)
+              AND cj.handoff_date=''
+              AND NOT EXISTS (SELECT 1 FROM stock_move_sites sms WHERE sms.site_id = cj.site_id)
+            ORDER BY cj.seq DESC
+            """,
+            (install_date, team, team),
+        ).fetchall()
+        if not rows:
+            raise ApiError(409, "empty_batch", "该日没有待发料住户。")
+
+        batch = [(r["site_id"], r["kit_id"]) for r in rows]
+        if isinstance(expected_sites, list):
+            if sorted(str(s) for s in expected_sites) != sorted(sid for sid, _ in batch):
+                raise ApiError(409, "batch_changed", "安装计划或发料状态已变化，请重新核对后提交。")
+
+        totals: dict[str, int] = {}
+        for _sid, kit_id in batch:
+            kit = store.DEMO_KITS.get(kit_id)
+            if not kit:
+                raise ApiError(400, "invalid_kit", f"套件 {kit_id} 不可用。")
+            for sku_id, qty in kit["amounts"].items():
+                totals[sku_id] = totals.get(sku_id, 0) + int(qty)
+
+        balance = store.compute_stock_balance(conn)
+        for sku_id, need_qty in totals.items():
+            if need_qty > balance.get(sku_id, 0):
+                raise ApiError(409, "insufficient_stock", "库存已变化，本批物料无法全部出库。")
+
+        move_id = store.next_entity_id(conn, "stock_moves", "MV-")
+        conn.execute(
+            """
+            INSERT INTO stock_moves (id, seq, date, install_date, created_at, type, operator, team, notes)
+            VALUES (?, ?, ?, ?, ?, '出库', ?, ?, ?)
+            """,
+            (move_id, store.next_seq(conn, "stock_moves"), out_date, install_date, store.now_iso(), operator, team, notes),
+        )
+        for sku_id, need_qty in totals.items():
+            conn.execute("INSERT INTO stock_move_lines (move_id, sku_id, qty) VALUES (?, ?, ?)", (move_id, sku_id, need_qty))
+        for sid, _ in batch:
+            conn.execute("INSERT INTO stock_move_sites (move_id, site_id) VALUES (?, ?)", (move_id, sid))
+
+        rev = store.bump_revision(conn)
+        return {"id": move_id, "issuedCount": len(batch), "revision": rev}, 201
+
+    return run_write_tx(_handle)
+
+
+# ---- Platform Account Management APIs ----
 
 
 @app.get(PREFIX + "api/me")
@@ -1111,33 +1694,26 @@ def get_me():
 
 @app.post(PREFIX + "api/me/password")
 def change_my_password():
-    user, err = require_api_user()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    body = request.get_json(silent=True) or {}
-    current_pw = str(body.get("currentPassword") or "")
-    new_pw = str(body.get("newPassword") or "")
-    if not 8 <= len(new_pw) <= 256:
-        return jsonify({"error": "invalid_password", "message": "新密码长度需为 8 至 256 位。"}), 400
-
-    db = db_conn()
-    row = db.execute("SELECT password_hash FROM users WHERE username=?", (user["username"],)).fetchone()
-    if not row or len(current_pw) > 256 or not check_password_hash(row["password_hash"], current_pw):
-        return jsonify({"error": "wrong_password", "message": "当前密码不正确。"}), 400
-
-    current_token = token_hash(session.get("auth", ""))
-    with db:
-        db.execute(
+    def _handle(conn, user, body):
+        current_pw = str(body.get("currentPassword") or "")
+        new_pw = str(body.get("newPassword") or "")
+        if not 8 <= len(new_pw) <= 256:
+            raise ApiError(400, "invalid_password", "新密码长度需为 8 至 256 位。")
+        row = conn.execute("SELECT password_hash FROM users WHERE username=?", (user["username"],)).fetchone()
+        if not row or len(current_pw) > 256 or not check_password_hash(row["password_hash"], current_pw):
+            raise ApiError(400, "wrong_password", "当前密码不正确。")
+        current_token = token_hash(session.get("auth", ""))
+        conn.execute(
             "UPDATE users SET password_hash=? WHERE username=?",
             (generate_password_hash(new_pw), user["username"]),
         )
-        db.execute(
+        conn.execute(
             "DELETE FROM logins WHERE username=? AND token_hash!=?",
             (user["username"], current_token),
         )
-    return jsonify({"ok": True})
+        return {"ok": True}, 200
+
+    return run_write_tx(_handle)
 
 
 @app.get(PREFIX + "api/staff")
@@ -1149,16 +1725,14 @@ def list_staff():
     rows = db.execute(
         "SELECT username, display_name, role, team FROM users WHERE active=1 ORDER BY created_at ASC, username ASC"
     ).fetchall()
-    amb_rows = db.execute(
-        "SELECT legacy_name FROM ambiguous_legacy_names ORDER BY legacy_name ASC"
-    ).fetchall()
+    amb_rows = db.execute("SELECT legacy_name FROM ambiguous_legacy_names ORDER BY legacy_name ASC").fetchall()
     return jsonify(
         {
             "staff": [
                 {
                     "username": row["username"],
                     "displayName": row["display_name"] or row["username"],
-                    "role": row["role"] if row["role"] in ROLES else "field",
+                    "role": row["role"] if row["role"] in store.ROLES else "field",
                     "team": row["team"] or "",
                 }
                 for row in rows
@@ -1181,228 +1755,175 @@ def list_users():
 
 @app.post(PREFIX + "api/users")
 def create_user():
-    _admin, err = require_api_admin()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    body = request.get_json(silent=True) or {}
-    username = str(body.get("username") or "").strip().lower()
-    password = str(body.get("password") or "")
-    display_name = str(body.get("displayName") or "").strip()[:40] or username
-    role = str(body.get("role") or "field").strip()
-    team = str(body.get("team") or "").strip()[:40]
-
-    if not USER_PATTERN.fullmatch(username):
-        return jsonify({"error": "invalid_username", "message": "账号需为 2-32 位小写字母、数字或 . _ - 字符。"}), 400
-    if not 8 <= len(password) <= 256:
-        return jsonify({"error": "invalid_password", "message": "密码长度需为 8 至 256 位。"}), 400
-    if role not in ROLES:
-        return jsonify({"error": "invalid_role", "message": "无效角色类型。"}), 400
-
-    now_ts = int(time.time())
-    with closing(accounts_write_connect()) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
-                db.execute("ROLLBACK")
-                return jsonify({"error": "duplicate_user", "message": "该账号已存在。"}), 409
-            db.execute(
-                "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                (username, generate_password_hash(password), display_name, role, team, now_ts),
+    def _handle(conn, _admin, body):
+        username = str(body.get("username") or "").strip().lower()
+        password = str(body.get("password") or "")
+        display_name = str(body.get("displayName") or "").strip()[:40] or username
+        role = str(body.get("role") or "field").strip()
+        team = str(body.get("team") or "").strip()[:40]
+        if not USER_PATTERN.fullmatch(username):
+            raise ApiError(400, "invalid_username", "账号需为 2-32 位小写字母、数字或 . _ - 字符。")
+        if not 8 <= len(password) <= 256:
+            raise ApiError(400, "invalid_password", "密码长度需为 8 至 256 位。")
+        if role not in store.ROLES:
+            raise ApiError(400, "invalid_role", "无效角色类型。")
+        if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            raise ApiError(409, "duplicate_user", "该账号已存在。")
+        now_ts = int(time.time())
+        conn.execute(
+            "INSERT INTO users (username, password_hash, display_name, role, team, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+            (username, generate_password_hash(password), display_name, role, team, now_ts),
+        )
+        same_count = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+            (display_name,),
+        ).fetchone()[0]
+        if same_count > 1:
+            conn.execute(
+                "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                (display_name, now_ts),
             )
-            same_name_count = db.execute(
-                "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
-                (display_name,),
-            ).fetchone()[0]
-            if same_name_count > 1:
-                db.execute(
-                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
-                    (display_name, now_ts),
-                )
-            row = db.execute(
-                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
-                (username,),
-            ).fetchone()
-            db.execute("COMMIT")
-            return jsonify({"user": _user_dict(row)}), 201
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
+        row = conn.execute(
+            "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+            (username,),
+        ).fetchone()
+        return {"user": _user_dict(row)}, 201
+
+    return run_write_tx(_handle, admin_only=True)
 
 
 @app.patch(PREFIX + "api/users/<username>")
 def update_user(username):
-    admin, err = require_api_admin()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    target_name = username.strip().lower()
-    body = request.get_json(silent=True) or {}
+    def _handle(conn, admin, body):
+        target_name = username.strip().lower()
+        existing = conn.execute(
+            "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+            (target_name,),
+        ).fetchone()
+        if not existing:
+            raise ApiError(404, "not_found", "账号不存在。")
 
-    should_migrate = False
-    ambiguous_legacy = False
-    old_display = ""
-    updated_dict = None
-    with closing(accounts_write_connect()) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            existing = db.execute(
-                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+        display_name = (
+            str(body["displayName"]).strip()[:40] if "displayName" in body else existing["display_name"]
+        ) or target_name
+        role = str(body["role"]).strip() if "role" in body else existing["role"]
+        team = str(body["team"]).strip()[:40] if "team" in body else existing["team"]
+        active = bool(body["active"]) if "active" in body else bool(existing["active"])
+        new_pw = body.get("password")
+
+        if role not in store.ROLES:
+            raise ApiError(400, "invalid_role", "无效角色类型。")
+        if new_pw is not None and new_pw != "" and not 8 <= len(str(new_pw)) <= 256:
+            raise ApiError(400, "invalid_password", "新密码长度需为 8 至 256 位。")
+        if target_name == admin["username"] and (not active or role != "admin"):
+            raise ApiError(400, "cannot_disable_self", "不能停用或降级当前登录的管理员账号。")
+        if existing["role"] == "admin" and existing["active"] == 1 and (role != "admin" or not active):
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
                 (target_name,),
-            ).fetchone()
-            if not existing:
-                db.execute("ROLLBACK")
-                return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
-
-            display_name = (
-                str(body["displayName"]).strip()[:40] if "displayName" in body else existing["display_name"]
-            ) or target_name
-            role = str(body["role"]).strip() if "role" in body else existing["role"]
-            team = str(body["team"]).strip()[:40] if "team" in body else existing["team"]
-            active = bool(body["active"]) if "active" in body else bool(existing["active"])
-            new_pw = body.get("password")
-
-            if role not in ROLES:
-                db.execute("ROLLBACK")
-                return jsonify({"error": "invalid_role", "message": "无效角色类型。"}), 400
-            if new_pw is not None and new_pw != "" and not 8 <= len(str(new_pw)) <= 256:
-                db.execute("ROLLBACK")
-                return jsonify({"error": "invalid_password", "message": "新密码长度需为 8 至 256 位。"}), 400
-            if target_name == admin["username"] and (not active or role != "admin"):
-                db.execute("ROLLBACK")
-                return (
-                    jsonify(
-                        {
-                            "error": "cannot_disable_self",
-                            "message": "不能停用或降级当前登录的管理员账号。",
-                        }
-                    ),
-                    400,
-                )
-
-            if existing["role"] == "admin" and existing["active"] == 1 and (role != "admin" or not active):
-                other_admins = db.execute(
-                    "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
-                    (target_name,),
-                ).fetchone()[0]
-                if other_admins == 0:
-                    db.execute("ROLLBACK")
-                    return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
-
-            now_ts = int(time.time())
-            old_display = (existing["display_name"] or "").strip() or target_name
-            if old_display != display_name and old_display != target_name:
-                already_ambiguous = db.execute(
-                    "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?",
-                    (old_display,),
-                ).fetchone()
-                matches_count = db.execute(
-                    "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
-                    (old_display,),
-                ).fetchone()[0]
-                if already_ambiguous or matches_count > 1:
-                    ambiguous_legacy = True
-                    db.execute(
-                        "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
-                        (old_display, now_ts),
-                    )
-                elif matches_count == 1:
-                    db.execute(
-                        "INSERT INTO pending_owner_migrations (old_name, username, actor, created_at) VALUES (?, ?, ?, ?)",
-                        (old_display, target_name, admin["username"], now_ts),
-                    )
-            else:
-                if db.execute(
-                    "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?",
-                    (display_name,),
-                ).fetchone():
-                    ambiguous_legacy = True
-
-            db.execute(
-                "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
-                (display_name, role, team, 1 if active else 0, target_name),
-            )
-            new_same_count = db.execute(
-                "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
-                (display_name,),
             ).fetchone()[0]
-            if new_same_count > 1:
-                ambiguous_legacy = True
-                db.execute(
-                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
-                    (display_name, now_ts),
-                )
-            if new_pw:
-                db.execute(
-                    "UPDATE users SET password_hash=? WHERE username=?",
-                    (generate_password_hash(str(new_pw)), target_name),
-                )
-                db.execute("DELETE FROM logins WHERE username=?", (target_name,))
-            elif not active:
-                db.execute("DELETE FROM logins WHERE username=?", (target_name,))
+            if other_admins == 0:
+                raise ApiError(400, "last_admin", "系统至少需保留一位启用中的管理员。")
 
-            updated = db.execute(
-                "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
-                (target_name,),
+        now_ts = int(time.time())
+        old_display = (existing["display_name"] or "").strip() or target_name
+        ambiguous_legacy = False
+        migrated_count = 0
+
+        if old_display != display_name and old_display != target_name:
+            already_amb = conn.execute(
+                "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?", (old_display,)
             ).fetchone()
-            updated_dict = _user_dict(updated)
-            db.execute("COMMIT")
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
+            matches_count = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+                (old_display,),
+            ).fetchone()[0]
+            if already_amb or matches_count > 1:
+                ambiguous_legacy = True
+                conn.execute(
+                    "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                    (old_display, now_ts),
+                )
+            elif matches_count == 1:
+                # Single-DB atomic migration in the exact same SQLite transaction!
+                for sql_stmt in (
+                    "UPDATE tickets SET owner=? WHERE owner=?",
+                    "UPDATE sites SET owner=? WHERE owner=?",
+                    "UPDATE plans SET owner=? WHERE owner=?",
+                    "UPDATE parts SET actor=? WHERE actor=?",
+                    "UPDATE stock_moves SET operator=? WHERE operator=?",
+                    "UPDATE construction_jobs SET handoff_owner=? WHERE handoff_owner=?",
+                    "UPDATE construction_stage_entries SET author=? WHERE author=?",
+                ):
+                    cur = conn.execute(sql_stmt, (target_name, old_display))
+                    migrated_count += cur.rowcount or 0
+                if migrated_count > 0:
+                    store.bump_revision(conn)
+        elif conn.execute(
+            "SELECT 1 FROM ambiguous_legacy_names WHERE legacy_name=?", (display_name,)
+        ).fetchone():
+            ambiguous_legacy = True
 
-    migrated_count = _drain_pending_owner_migrations(target_username=target_name)
-    return jsonify(
-        {
-            "user": updated_dict,
+        conn.execute(
+            "UPDATE users SET display_name=?, role=?, team=?, active=? WHERE username=?",
+            (display_name, role, team, 1 if active else 0, target_name),
+        )
+        new_same_count = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE (CASE WHEN TRIM(display_name)='' THEN username ELSE TRIM(display_name) END)=?",
+            (display_name,),
+        ).fetchone()[0]
+        if new_same_count > 1:
+            ambiguous_legacy = True
+            conn.execute(
+                "INSERT OR IGNORE INTO ambiguous_legacy_names (legacy_name, recorded_at) VALUES (?, ?)",
+                (display_name, now_ts),
+            )
+        if new_pw:
+            conn.execute(
+                "UPDATE users SET password_hash=? WHERE username=?",
+                (generate_password_hash(str(new_pw)), target_name),
+            )
+            conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
+        elif not active:
+            conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
+
+        updated = conn.execute(
+            "SELECT username, display_name, role, team, active, created_at FROM users WHERE username=?",
+            (target_name,),
+        ).fetchone()
+        return {
+            "user": _user_dict(updated),
             "migratedRecords": migrated_count,
             "ambiguousLegacyName": ambiguous_legacy,
-        }
-    )
+        }, 200
+
+    return run_write_tx(_handle, admin_only=True)
 
 
 @app.delete(PREFIX + "api/users/<username>")
 def delete_user(username):
-    admin, err = require_api_admin()
-    if err:
-        return err
-    if not verify_api_csrf():
-        return jsonify({"error": "csrf_failed"}), 403
-    target_name = username.strip().lower()
-    if target_name == admin["username"]:
-        return jsonify({"error": "cannot_delete_self", "message": "不能删除当前登录的管理员账号。"}), 400
+    def _handle(conn, admin, _body):
+        target_name = username.strip().lower()
+        if target_name == admin["username"]:
+            raise ApiError(400, "cannot_delete_self", "不能删除当前登录的管理员账号。")
+        existing = conn.execute("SELECT role, active FROM users WHERE username=?", (target_name,)).fetchone()
+        if not existing:
+            raise ApiError(404, "not_found", "账号不存在。")
+        if existing["role"] == "admin" and existing["active"] == 1:
+            other_admins = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
+                (target_name,),
+            ).fetchone()[0]
+            if other_admins == 0:
+                raise ApiError(400, "last_admin", "系统至少需保留一位启用中的管理员。")
+        conn.execute("DELETE FROM logins WHERE username=?", (target_name,))
+        conn.execute("DELETE FROM users WHERE username=?", (target_name,))
+        return {"ok": True}, 200
 
-    with closing(accounts_write_connect()) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            existing = db.execute(
-                "SELECT role, active FROM users WHERE username=?", (target_name,)
-            ).fetchone()
-            if not existing:
-                db.execute("ROLLBACK")
-                return jsonify({"error": "not_found", "message": "账号不存在。"}), 404
+    return run_write_tx(_handle, admin_only=True)
 
-            if existing["role"] == "admin" and existing["active"] == 1:
-                other_admins = db.execute(
-                    "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND username!=?",
-                    (target_name,),
-                ).fetchone()[0]
-                if other_admins == 0:
-                    db.execute("ROLLBACK")
-                    return jsonify({"error": "last_admin", "message": "系统至少需保留一位启用中的管理员。"}), 400
 
-            db.execute("DELETE FROM logins WHERE username=?", (target_name,))
-            db.execute("DELETE FROM users WHERE username=?", (target_name,))
-            db.execute("COMMIT")
-            return jsonify({"ok": True})
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
+# ---- Static Delivery ----
 
 
 @app.get(PREFIX + "login-photo.jpg")
@@ -1449,26 +1970,33 @@ def protected_site(asset="index.html"):
 def set_user(username, password, role="admin", display_name="", team=""):
     if not USER_PATTERN.fullmatch(username) or not 8 <= len(password) <= 256:
         raise SystemExit("Use a valid username and a password of 8 to 256 characters.")
-    if role not in ROLES:
+    if role not in store.ROLES:
         raise SystemExit("Role must be admin, dispatcher, or field.")
     now_ts = int(time.time())
-    with closing(connect()) as db, db:
-        db.execute(
-            """
-            INSERT INTO users (username, password_hash, display_name, role, team, active, created_at)
-            VALUES (?, ?, ?, ?, ?, 1, ?)
-            ON CONFLICT(username) DO UPDATE SET
-              password_hash=excluded.password_hash,
-              role=excluded.role,
-              active=1
-            """,
-            (username, generate_password_hash(password), display_name or username, role, team, now_ts),
-        )
-        db.execute("DELETE FROM logins WHERE username=?", (username,))
+    with closing(store.connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (username, password_hash, display_name, role, team, active, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                  password_hash=excluded.password_hash,
+                  role=excluded.role,
+                  active=1
+                """,
+                (username, generate_password_hash(password), display_name or username, role, team, now_ts),
+            )
+            conn.execute("DELETE FROM logins WHERE username=?", (username,))
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
 
 
 if __name__ == "__main__":
-    init_db()
+    store.init_db()
     if len(sys.argv) >= 3 and sys.argv[1] == "set-user":
         cli_role = sys.argv[3] if len(sys.argv) >= 4 else "admin"
         set_user(sys.argv[2], sys.stdin.readline().rstrip("\r\n"), role=cli_role)

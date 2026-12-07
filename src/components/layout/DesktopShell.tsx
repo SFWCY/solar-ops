@@ -8,7 +8,6 @@ import {
   Cloud,
   CloudOff,
   Database,
-  Download,
   FileText,
   Globe,
   HardHat,
@@ -117,10 +116,7 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
     accountName,
     currentUser,
     syncStatus,
-    conflictBackups,
-    hasConflictBackup,
-    downloadConflictBackup,
-    clearConflictBackup,
+    offlinePendingCount,
     refreshFromServer,
     reminders,
     stockAlerts,
@@ -326,61 +322,42 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
             </a>
 
             {accountName && (
-              <div className="hidden items-center gap-1.5 sm:inline-flex">
-                <button
-                  type="button"
-                  onClick={() => void refreshFromServer(false)}
-                  title={t("点击立即同步云端数据")}
-                  className={cn(
-                    "inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors",
-                    syncStatus === "synced"
-                      ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
-                      : syncStatus === "syncing"
-                        ? "border-sky-200 bg-sky-50 text-sky-700"
-                        : syncStatus === "error"
-                          ? "border-rose-200 bg-rose-50 text-rose-700"
-                          : "border-amber-200 bg-amber-50 text-amber-700"
-                  )}
-                >
-                  {syncStatus === "syncing" ? (
-                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  ) : syncStatus === "offline" || syncStatus === "conflict" || syncStatus === "error" ? (
-                    <CloudOff className="h-3.5 w-3.5" />
-                  ) : (
-                    <Cloud className="h-3.5 w-3.5" />
-                  )}
-                  <span className="hidden lg:inline">
-                    {t(
-                      syncStatus === "synced"
-                        ? "云端已同步"
-                        : syncStatus === "syncing"
-                          ? "正在同步"
-                          : syncStatus === "conflict"
-                            ? "冲突已合并"
+              <button
+                type="button"
+                onClick={() => void refreshFromServer(false)}
+                title={t("点击立即刷新服务端数据")}
+                className={cn(
+                  "hidden h-9 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium shadow-hairline transition-colors sm:inline-flex",
+                  syncStatus === "synced" && offlinePendingCount === 0
+                    ? "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70"
+                    : syncStatus === "syncing"
+                      ? "border-sky-200 bg-sky-50 text-sky-700"
+                      : syncStatus === "error"
+                        ? "border-rose-200 bg-rose-50 text-rose-700"
+                        : "border-amber-200 bg-amber-50 text-amber-700"
+                )}
+              >
+                {syncStatus === "syncing" ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : syncStatus === "offline" || syncStatus === "error" || offlinePendingCount > 0 ? (
+                  <CloudOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                <span className="hidden lg:inline">
+                  {offlinePendingCount > 0
+                    ? `${t("离线待传")} (${fmt(offlinePendingCount)})`
+                    : t(
+                        syncStatus === "synced"
+                          ? "云端已同步"
+                          : syncStatus === "syncing"
+                            ? "正在同步"
                             : syncStatus === "error"
                               ? "保存受阻"
-                              : "离线缓存"
-                    )}
-                  </span>
-                </button>
-                {hasConflictBackup && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      conflictBackups.length === 1
-                        ? downloadConflictBackup(conflictBackups[0].id)
-                        : setModal({ type: "demo-info" })
-                    }
-                    title={t("查看或下载未同步冲突备份")}
-                    className="inline-flex h-9 items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-800 shadow-hairline hover:bg-amber-100"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span className="hidden lg:inline">
-                      {t("冲突备份")} ({fmt(conflictBackups.length)})
-                    </span>
-                  </button>
-                )}
-              </div>
+                              : "离线模式"
+                      )}
+                </span>
+              </button>
             )}
 
             {/* Alerts Popover */}
@@ -475,20 +452,8 @@ export const DesktopShell: React.FC<{ children: React.ReactNode }> = ({ children
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setModal({ type: "demo-info" })}>
                     <Database className="h-4 w-4 text-slate-400" />
-                    {t("数据与备份")}
+                    {t("数据管理")}
                   </DropdownMenuItem>
-                  {hasConflictBackup && (
-                    <DropdownMenuItem onSelect={() => downloadConflictBackup()}>
-                      <Download className="h-4 w-4 text-amber-600" />
-                      {t("导出全部冲突备份")} ({fmt(conflictBackups.length)})
-                    </DropdownMenuItem>
-                  )}
-                  {hasConflictBackup && (
-                    <DropdownMenuItem onSelect={() => clearConflictBackup()}>
-                      <Database className="h-4 w-4 text-slate-400" />
-                      {t("清除全部冲突备份")}
-                    </DropdownMenuItem>
-                  )}
                   <DropdownMenuItem danger onSelect={() => logout(false)}>
                     <LogOut className="h-4 w-4" />
                     {t("退出登录")}

@@ -14,15 +14,11 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import {
-  defaultChecks,
-  ticketTypes,
-  today,
-} from "@/data/seed";
+import { ticketTypes, today } from "@/data/seed";
 import { useI18n } from "@/i18n";
 import { googleNavUrl, isOverdueTicket } from "@/lib/geo";
 import { buildHashUrl, useRouter } from "@/router/hash-router";
-import { appendLog, applyTicketStatus, nextId, uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
+import { uploadCompressedPhoto, useOps, useStaffOptions } from "@/store/ops-store";
 import type { Priority, Ticket, TicketStatus } from "@/types/ops";
 import { Badge, PriorityBadge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -210,7 +206,7 @@ export const TicketDrawer: React.FC = () => {
 };
 
 export const TicketFormModal: React.FC = () => {
-  const { db, modal, closeModal, getTicket, getSite, saveChange, showToast } = useOps();
+  const { db, modal, closeModal, getTicket, getSite, apiMutate, showToast } = useOps();
   const staffOptions = useStaffOptions();
   const { t, fmt } = useI18n();
   const { navigate } = useRouter();
@@ -228,6 +224,7 @@ export const TicketFormModal: React.FC = () => {
   const [source, setSource] = useState("电话报修");
   const [description, setDescription] = useState("");
   const [review, setReview] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -241,6 +238,7 @@ export const TicketFormModal: React.FC = () => {
     setSource(original ? "巡检转维修" : "电话报修");
     setDescription(original ? original.notes : "");
     setReview(false);
+    setSaving(false);
     setError("");
   }, [open, modal, original, t]);
 
@@ -251,8 +249,9 @@ export const TicketFormModal: React.FC = () => {
       )
     : [];
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setError("");
     const site = getSite(siteId);
     if (!site) {
@@ -268,40 +267,27 @@ export const TicketFormModal: React.FC = () => {
       return;
     }
 
+    setSaving(true);
     try {
-      const created = saveChange((next) => {
-        const entry: Ticket = {
-          id: nextId(next.tickets, "WO-", 1048),
-          siteId: site.id,
-          parent: parentId || undefined,
-          title: title.trim(),
-          description: description.trim(),
-          owner,
-          type,
-          priority,
-          due,
-          source,
-          review: review || priority === "紧急",
-          status: owner ? "assigned" : "new",
-          created: today,
-          checks: type === "定期巡检" ? [...defaultChecks] : [],
-          log: [],
-          notes: "",
-          completed: "",
-        };
-        appendLog(entry, `建立工单 · ${entry.source}`);
-        next.tickets.unshift(entry);
-        if (original) {
-          const parentTicket = next.tickets.find((item) => item.id === parentId);
-          if (parentTicket) appendLog(parentTicket, `已建立关联维修工单 ${entry.id}`);
-        }
-        return entry;
+      const created = await apiMutate<{ id: string }>("api/tickets", "POST", {
+        siteId: site.id,
+        parentId: parentId || "",
+        title: title.trim(),
+        description: description.trim(),
+        owner,
+        type,
+        priority,
+        due,
+        source,
+        review,
       });
       closeModal();
       showToast("工单已登记");
       navigate("ticket", { id: created.id });
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -417,7 +403,7 @@ export const TicketFormModal: React.FC = () => {
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button type="submit" variant="primary">
+          <Button type="submit" variant="primary" disabled={saving}>
             {t("创建工单")}
           </Button>
         </div>
@@ -431,12 +417,11 @@ export const AssignModal: React.FC = () => {
     modal,
     closeModal,
     getTicket,
-    saveChange,
+    apiMutate,
     clearBulkSelection,
     showToast,
     assignablePeople,
     canonicalPersonId,
-    resolvePersonName,
   } = useOps();
   const staffOptions = useStaffOptions();
   const { t } = useI18n();
@@ -449,6 +434,7 @@ export const AssignModal: React.FC = () => {
   const [owner, setOwner] = useState("");
   const [due, setDue] = useState(today);
   const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -456,37 +442,32 @@ export const AssignModal: React.FC = () => {
     setOwner(canonicalPersonId(single?.owner) || assignablePeople[0] || "");
     setDue(single?.due || today);
     setNotes("");
+    setSaving(false);
     setError("");
   }, [open, single, assignablePeople, canonicalPersonId]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!owner) {
       setError(t("请选择"));
       return;
     }
+    setSaving(true);
     try {
-      saveChange((next) => {
-        for (const item of items) {
-          const tk = next.tickets.find((r) => r.id === item.id);
-          if (!tk || !["new", "assigned", "working", "paused"].includes(tk.status)) continue;
-          const prevName = resolvePersonName(tk.owner);
-          const nextName = resolvePersonName(owner);
-          const prefix =
-            tk.owner && tk.owner !== owner ? `转派 ${prevName} → ` : "安排 ";
-          const dueSuffix = tk.due && tk.due !== due ? `（原计划 ${tk.due}）` : "";
-          const noteSuffix = notes.trim() ? ` · ${notes.trim()}` : "";
-          appendLog(tk, `${prefix}${nextName} · ${due}${dueSuffix}${noteSuffix}`);
-          tk.owner = owner;
-          tk.due = due;
-          if (tk.status === "new") tk.status = "assigned";
-        }
+      await apiMutate("api/tickets/assign", "POST", {
+        ticketIds: items.map((item) => item.id),
+        owner,
+        due,
+        notes: notes.trim(),
       });
       clearBulkSelection();
       closeModal();
       showToast("派工安排已保存");
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -536,7 +517,8 @@ export const FieldWorkModal: React.FC = () => {
     getDraft,
     writeDraft,
     clearDraft,
-    saveChange,
+    apiMutate,
+    queueOfflineWork,
     showToast,
   } = useOps();
   const { t } = useI18n();
@@ -551,6 +533,7 @@ export const FieldWorkModal: React.FC = () => {
   const [legacyDraftHint, setLegacyDraftHint] = useState(false);
   const [error, setError] = useState("");
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [saving, setSaving] = useState(false);
   const sessionRef = useRef(0);
 
   useEffect(() => {
@@ -608,9 +591,9 @@ export const FieldWorkModal: React.FC = () => {
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (uploadingCount > 0) return;
+    if (uploadingCount > 0 || saving) return;
     setError("");
     if (
       ticket.checks.length > 0 &&
@@ -623,24 +606,25 @@ export const FieldWorkModal: React.FC = () => {
       setError(t("请填写发现的问题与处理结果。"));
       return;
     }
+    setSaving(true);
     try {
-      const isOnline = navigator.onLine;
-      saveChange((next) => {
-        const entry = next.tickets.find((item) => item.id === ticket.id);
-        if (!entry || entry.status !== "working" || entry.offline) {
-          throw new Error("当前工单状态已变化，请刷新后重试。");
-        }
-        entry.notes = notes.trim();
-        entry.photos = photos;
-        entry.results = results;
-        if (isOnline) {
-          const target: TicketStatus = entry.review ? "review" : "done";
-          applyTicketStatus(next, entry, target, "已提交现场记录");
-        } else {
-          entry.offline = { alert: alertFollowup };
-          appendLog(entry, "离线现场记录已存本机");
-        }
-      });
+      const isOnline = typeof navigator === "undefined" || navigator.onLine;
+      if (isOnline) {
+        await apiMutate(`api/tickets/${encodeURIComponent(ticket.id)}/work`, "POST", {
+          notes: notes.trim(),
+          photos,
+          results,
+          alertFollowup,
+        });
+      } else {
+        queueOfflineWork({
+          ticketId: ticket.id,
+          notes: notes.trim(),
+          photos,
+          results,
+          alertFollowup,
+        });
+      }
       clearDraft(ticket.id);
       if (alertFollowup && isOnline) {
         setModal({ type: "ticket-form", siteId: ticket.siteId, parentId: ticket.id });
@@ -650,6 +634,8 @@ export const FieldWorkModal: React.FC = () => {
       }
     } catch (err) {
       setError(t((err as Error).message));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -764,7 +750,7 @@ export const FieldWorkModal: React.FC = () => {
             <Button variant="secondary" onClick={closeModal}>
               {t("取消")}
             </Button>
-            <Button type="submit" variant="primary" disabled={uploadingCount > 0}>
+            <Button type="submit" variant="primary" disabled={uploadingCount > 0 || saving}>
               {t("提交记录")}
             </Button>
           </div>
@@ -775,20 +761,24 @@ export const FieldWorkModal: React.FC = () => {
 };
 
 export const ReviewModal: React.FC = () => {
-  const { modal, closeModal, getTicket, transitionTicket, showToast } = useOps();
+  const { modal, closeModal, getTicket, transitionTicket } = useOps();
   const { t } = useI18n();
   const { navigate } = useRouter();
+  const [saving, setSaving] = useState(false);
 
   const open = modal.type === "review-ticket";
   const ticket = open ? getTicket(modal.ticketId) : undefined;
   if (!open || !ticket) return null;
 
-  const confirm = () => {
+  const confirm = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
-      transitionTicket(ticket.id, "done");
-      closeModal();
-    } catch (err) {
-      showToast((err as Error).message);
+      if (await transitionTicket(ticket.id, "done")) {
+        closeModal();
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -818,7 +808,7 @@ export const ReviewModal: React.FC = () => {
           <Button variant="secondary" onClick={closeModal}>
             {t("取消")}
           </Button>
-          <Button variant="primary" onClick={confirm}>
+          <Button variant="primary" disabled={saving} onClick={() => void confirm()}>
             <Check className="h-4 w-4" />
             {t("确认验收")}
           </Button>
@@ -829,15 +819,17 @@ export const ReviewModal: React.FC = () => {
 };
 
 export const ReasonModal: React.FC = () => {
-  const { modal, closeModal, transitionTicket, showToast } = useOps();
+  const { modal, closeModal, transitionTicket } = useOps();
   const { t } = useI18n();
   const [reason, setReason] = useState("");
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   const open = modal.type === "reason";
   useEffect(() => {
     if (open) {
       setReason("");
+      setSaving(false);
       setError("");
     }
   }, [open]);
@@ -851,17 +843,20 @@ export const ReasonModal: React.FC = () => {
   };
   const title = titleMap[modal.target] || "重新打开工单";
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!reason.trim()) {
       setError(t("请填写操作原因。"));
       return;
     }
+    setSaving(true);
     try {
-      transitionTicket(modal.ticketId, modal.target, reason.trim());
-      closeModal();
-    } catch (err) {
-      showToast((err as Error).message);
+      if (await transitionTicket(modal.ticketId, modal.target, reason.trim())) {
+        closeModal();
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
