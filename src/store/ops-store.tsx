@@ -45,6 +45,7 @@ export interface OfflineWorkEntry {
   requestId: string;
   notes: string;
   photos: string[];
+  uploadedPhotoUrls?: Record<number, string>;
   results: string[];
   alertFollowup: boolean;
   savedAt: number;
@@ -147,49 +148,127 @@ function loadDatabase(storageKey: string, accountName?: string): OpsDatabase {
   return accountName ? emptyDatabase() : seedData();
 }
 
-function readOfflineWorkMap(offlineKey: string): Record<string, OfflineWorkEntry> {
-  if (!offlineKey) return {};
-  try {
-    const raw = localStorage.getItem(offlineKey);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const normalized: Record<string, OfflineWorkEntry> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, OfflineWorkEntry>)) {
-        if (v && typeof v === "object") {
-          normalized[k] = { ...v, entryId: v.entryId || k };
-        }
-      }
-      return normalized;
-    }
-  } catch {
-    // ignore malformed cache
-  }
-  return {};
+function getLegacyOfflineBlobKey(accountName?: string): string {
+  return accountName ? `rixun-offline-work:${accountName}` : "";
 }
 
-function writeOfflineWorkMap(offlineKey: string, next: Record<string, OfflineWorkEntry>) {
-  if (!offlineKey) return;
+function getOfflineItemPrefix(accountName?: string): string {
+  return accountName ? `rixun-offline-item:${accountName}:` : "";
+}
+
+function getOfflineItemKey(accountName: string | undefined, entryId: string): string {
+  const prefix = getOfflineItemPrefix(accountName);
+  return prefix && entryId ? `${prefix}${entryId}` : "";
+}
+
+function writeOfflineItem(accountName: string | undefined, entryId: string, entry: OfflineWorkEntry) {
+  const itemKey = getOfflineItemKey(accountName, entryId);
+  if (!itemKey) return;
   try {
-    if (Object.keys(next).length === 0) {
-      localStorage.removeItem(offlineKey);
-    } else {
-      localStorage.setItem(offlineKey, JSON.stringify(next));
-    }
+    localStorage.setItem(itemKey, JSON.stringify({ ...entry, entryId }));
   } catch {
     throw new Error("浏览器本地存储空间不足，无法保存离线记录，请清理空间后重试。");
   }
 }
 
-function mutateOfflineWorkMap(
-  offlineKey: string,
-  mutator: (latest: Record<string, OfflineWorkEntry>) => Record<string, OfflineWorkEntry> | null
-): Record<string, OfflineWorkEntry> {
-  const latest = readOfflineWorkMap(offlineKey);
-  const next = mutator(latest);
-  if (next === null) return latest;
-  writeOfflineWorkMap(offlineKey, next);
-  return next;
+function readOfflineItem(accountName: string | undefined, entryId: string): OfflineWorkEntry | null {
+  const itemKey = getOfflineItemKey(accountName, entryId);
+  if (!itemKey) return null;
+  try {
+    const raw = localStorage.getItem(itemKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { ...(parsed as OfflineWorkEntry), entryId };
+    }
+  } catch {
+    // ignore malformed item
+  }
+  return null;
+}
+
+function removeOfflineItem(accountName: string | undefined, entryId: string) {
+  const itemKey = getOfflineItemKey(accountName, entryId);
+  if (!itemKey) return;
+  try {
+    localStorage.removeItem(itemKey);
+  } catch {
+    // ignore
+  }
+}
+
+function migrateLegacyOfflineBlob(accountName?: string) {
+  const legacyKey = getLegacyOfflineBlobKey(accountName);
+  if (!legacyKey || typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(legacyKey);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, OfflineWorkEntry>)) {
+        if (!v || typeof v !== "object") continue;
+        const entryId = v.entryId || v.requestId || k;
+        if (!readOfflineItem(accountName, entryId)) {
+          writeOfflineItem(accountName, entryId, {
+            ...v,
+            entryId,
+            requestId: v.requestId || entryId,
+          });
+        }
+      }
+    }
+    localStorage.removeItem(legacyKey);
+  } catch {
+    // ignore migration errors and retain legacy key for safety
+  }
+}
+
+function readOfflineWorkMap(accountName?: string): Record<string, OfflineWorkEntry> {
+  const prefix = getOfflineItemPrefix(accountName);
+  if (!prefix || typeof localStorage === "undefined") return {};
+  migrateLegacyOfflineBlob(accountName);
+  const entries: Record<string, OfflineWorkEntry> = {};
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const storageK = localStorage.key(i);
+      if (!storageK || !storageK.startsWith(prefix)) continue;
+      const entryId = storageK.slice(prefix.length);
+      if (!entryId) continue;
+      const item = readOfflineItem(accountName, entryId);
+      if (item) {
+        entries[entryId] = item;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return entries;
+}
+
+async function withCrossTabEntryLock(
+  lockName: string,
+  activeSet: Set<string>,
+  fn: () => Promise<void>
+): Promise<void> {
+  if (
+    typeof navigator !== "undefined" &&
+    "locks" in navigator &&
+    navigator.locks &&
+    typeof navigator.locks.request === "function"
+  ) {
+    await navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
+      if (!lock) return;
+      await fn();
+    });
+    return;
+  }
+  if (activeSet.has(lockName)) return;
+  activeSet.add(lockName);
+  try {
+    await fn();
+  } finally {
+    activeSet.delete(lockName);
+  }
 }
 
 function scanLegacyV17Records(accountName?: string): LegacyPendingRecord[] {
@@ -497,14 +576,12 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const { lang, t } = useI18n();
   const accountName = useMemo(() => getAccountName(), []);
   const storageKey = useMemo(() => getStorageKey(accountName), [accountName]);
-  const offlineKey = useMemo(
-    () => (accountName ? `rixun-offline-work:${accountName}` : ""),
-    [accountName]
-  );
+  const itemPrefix = useMemo(() => getOfflineItemPrefix(accountName), [accountName]);
+  const legacyOfflineKey = useMemo(() => getLegacyOfflineBlobKey(accountName), [accountName]);
 
   const [rawDb, setRawDb] = useState<OpsDatabase>(() => loadDatabase(storageKey, accountName));
   const [offlineWorkMap, setOfflineWorkMap] = useState<Record<string, OfflineWorkEntry>>(() =>
-    readOfflineWorkMap(offlineKey)
+    readOfflineWorkMap(accountName)
   );
   const [legacyV17Records, setLegacyV17Records] = useState<LegacyPendingRecord[]>(() =>
     scanLegacyV17Records(accountName)
@@ -545,6 +622,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   const hydratedRef = useRef<boolean>(false);
   const bootstrapLockRef = useRef<boolean>(false);
   const resumingOfflineRef = useRef<boolean>(false);
+  const activeLocksRef = useRef<Set<string>>(new Set());
   const lastRemoteDbRef = useRef<OpsDatabase | null>(null);
   const draftMemoryRef = useRef<Record<string, WorkDraft>>({});
   const toastTimerRef = useRef<number | undefined>(undefined);
@@ -756,60 +834,51 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 
   const queueOfflineWork = useCallback(
     (entry: Omit<OfflineWorkEntry, "savedAt">) => {
-      if (!offlineKey) return;
+      if (!accountName) return;
       const reqId =
         entry.requestId ||
         (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
       const entryKey = entry.entryId || reqId;
-      const next = mutateOfflineWorkMap(offlineKey, (latest) => {
-        const updated: Record<string, OfflineWorkEntry> = {};
-        for (const [k, existing] of Object.entries(latest)) {
-          const sameLivePending =
-            existing.status !== "conflict" &&
-            Boolean(entry.ticketUid) &&
-            existing.ticketUid === entry.ticketUid;
-          if (!sameLivePending) {
-            updated[k] = existing;
+      const record: OfflineWorkEntry = {
+        ...entry,
+        entryId: entryKey,
+        requestId: reqId,
+        status: entry.status || "pending",
+        savedAt: Date.now(),
+      };
+      // Write this entry into its own per-entry localStorage key first so concurrent tabs never collide.
+      writeOfflineItem(accountName, entryKey, record);
+      if (record.ticketUid) {
+        const existingMap = readOfflineWorkMap(accountName);
+        for (const [k, existing] of Object.entries(existingMap)) {
+          if (k !== entryKey && existing.status !== "conflict" && existing.ticketUid === record.ticketUid) {
+            removeOfflineItem(accountName, k);
           }
         }
-        updated[entryKey] = {
-          ...entry,
-          entryId: entryKey,
-          requestId: reqId,
-          status: entry.status || "pending",
-          savedAt: Date.now(),
-        };
-        return updated;
-      });
-      setOfflineWorkMap(next);
+      }
+      setOfflineWorkMap(readOfflineWorkMap(accountName));
     },
-    [offlineKey]
+    [accountName]
   );
 
   const discardOfflineWork = useCallback(
     (entryKey: string) => {
-      if (!offlineKey) return;
-      const next = mutateOfflineWorkMap(offlineKey, (latest) => {
-        if (!(entryKey in latest)) return null;
-        const copy = { ...latest };
-        delete copy[entryKey];
-        return copy;
-      });
-      setOfflineWorkMap(next);
+      if (!accountName) return;
+      removeOfflineItem(accountName, entryKey);
+      setOfflineWorkMap(readOfflineWorkMap(accountName));
     },
-    [offlineKey]
+    [accountName]
   );
 
   const exportOfflineWork = useCallback(
     (entryKey: string) => {
-      const current = readOfflineWorkMap(offlineKey);
-      const entry = current[entryKey];
+      const entry = readOfflineItem(accountName, entryKey);
       if (!entry) return;
       downloadJsonFile(`offline-work-${entry.ticketId}.json`, JSON.stringify(entry, null, 2));
     },
-    [offlineKey]
+    [accountName]
   );
 
   const exportLegacyV17Record = useCallback(
@@ -831,114 +900,130 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   }, []);
 
   const resumeOfflineWork = useCallback(async () => {
-    if (!accountName || !offlineKey || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    if (!accountName || (typeof navigator !== "undefined" && !navigator.onLine)) return;
     if (resumingOfflineRef.current) return;
     resumingOfflineRef.current = true;
     try {
-      const initialMap = readOfflineWorkMap(offlineKey);
+      const initialMap = readOfflineWorkMap(accountName);
       const entryKeys = Object.keys(initialMap).filter((k) => initialMap[k]?.status !== "conflict");
       if (entryKeys.length === 0) return;
       let syncedCount = 0;
       let conflictCount = 0;
       for (const entryKey of entryKeys) {
-        const item = initialMap[entryKey];
-        if (!item) continue;
-        if (!item.ticketUid) {
-          const next = mutateOfflineWorkMap(offlineKey, (latest) => {
-            const cur = latest[entryKey];
-            if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) return null;
-            return {
-              ...latest,
-              [entryKey]: {
-                ...cur,
-                status: "conflict",
-                conflictReason: "旧版离线记录缺少工单唯一标识，无法自动确认归属，请人工核对后处理。",
-              },
-            };
-          });
-          setOfflineWorkMap(next);
-          conflictCount += 1;
-          continue;
-        }
-        try {
-          // Upload any data:image/ photos and persist each returned server URL BEFORE POSTing /work
-          // so retries with the same requestId produce the exact same payload hash.
-          const currentEntry = readOfflineWorkMap(offlineKey)[entryKey];
-          if (!currentEntry || currentEntry.requestId !== item.requestId || currentEntry.savedAt !== item.savedAt) {
-            continue;
-          }
-          const finalPhotos = [...currentEntry.photos];
-          for (let idx = 0; idx < finalPhotos.length; idx += 1) {
-            const p = finalPhotos[idx];
-            if (p && p.trim().toLowerCase().startsWith("data:image/")) {
-              const uploadedUrl = await uploadDataUrlPhoto(p, "field");
-              finalPhotos[idx] = uploadedUrl;
-              const nextMap = mutateOfflineWorkMap(offlineKey, (latest) => {
-                const cur = latest[entryKey];
-                if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) return null;
-                const updatedPhotos = [...cur.photos];
-                updatedPhotos[idx] = uploadedUrl;
-                return {
-                  ...latest,
-                  [entryKey]: {
-                    ...cur,
-                    photos: updatedPhotos,
-                  },
-                };
-              });
-              setOfflineWorkMap(nextMap);
-            }
-          }
-          const readyEntry = readOfflineWorkMap(offlineKey)[entryKey];
-          if (!readyEntry || readyEntry.requestId !== item.requestId || readyEntry.savedAt !== item.savedAt) {
-            continue;
-          }
-          const res = await apiFetch(`api/tickets/${encodeURIComponent(readyEntry.ticketId)}/work`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              ticketUid: readyEntry.ticketUid,
-              requestId: readyEntry.requestId,
-              notes: readyEntry.notes,
-              photos: readyEntry.photos,
-              results: readyEntry.results,
-              alertFollowup: readyEntry.alertFollowup,
-            }),
-          });
-          if (res.ok) {
-            const nextMap = mutateOfflineWorkMap(offlineKey, (latest) => {
-              const cur = latest[entryKey];
-              if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) return null;
-              const copy = { ...latest };
-              delete copy[entryKey];
-              return copy;
+        const lockName = `rixun-offline-resume:${accountName}:${entryKey}`;
+        await withCrossTabEntryLock(lockName, activeLocksRef.current, async () => {
+          const item = readOfflineItem(accountName, entryKey);
+          if (!item || item.status === "conflict") return;
+          if (!item.ticketUid) {
+            writeOfflineItem(accountName, entryKey, {
+              ...item,
+              status: "conflict",
+              conflictReason: "旧版离线记录缺少工单唯一标识，无法自动确认归属，请人工核对后处理。",
             });
-            setOfflineWorkMap(nextMap);
-            syncedCount += 1;
-          } else if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
-            const errPayload = (await res.json().catch(() => ({}))) as {
-              message?: string;
-              error?: string;
-            };
-            const nextMap = mutateOfflineWorkMap(offlineKey, (latest) => {
-              const cur = latest[entryKey];
-              if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) return null;
-              return {
-                ...latest,
-                [entryKey]: {
-                  ...cur,
-                  status: "conflict",
-                  conflictReason:
-                    errPayload.message || errPayload.error || "工单状态已变化，无法自动提交。",
-                },
-              };
-            });
-            setOfflineWorkMap(nextMap);
+            setOfflineWorkMap(readOfflineWorkMap(accountName));
             conflictCount += 1;
+            return;
           }
-        } catch {
-          // Keep queued entry with any already-uploaded photo URLs intact for next online attempt
-        }
+
+          const attemptSubmit = async (retriedMissingPhoto: boolean): Promise<void> => {
+            let current = readOfflineItem(accountName, entryKey);
+            if (!current || current.status === "conflict") return;
+            const uploadedMap: Record<number, string> = { ...(current.uploadedPhotoUrls || {}) };
+
+            // Upload local data:image/ photos to server and record URLs side-by-side without overwriting
+            // original local photo bytes, so if orphan cleanup removes pre-uploads we can still recover.
+            for (let idx = 0; idx < current.photos.length; idx += 1) {
+              const rawPhoto = current.photos[idx];
+              if (rawPhoto && rawPhoto.trim().toLowerCase().startsWith("data:image/") && !uploadedMap[idx]) {
+                const uploadedUrl = await uploadDataUrlPhoto(rawPhoto, "field");
+                uploadedMap[idx] = uploadedUrl;
+                const latestBeforePhoto = readOfflineItem(accountName, entryKey);
+                if (
+                  !latestBeforePhoto ||
+                  latestBeforePhoto.requestId !== current.requestId ||
+                  latestBeforePhoto.savedAt !== current.savedAt
+                ) {
+                  return;
+                }
+                current = {
+                  ...latestBeforePhoto,
+                  uploadedPhotoUrls: { ...uploadedMap },
+                };
+                writeOfflineItem(accountName, entryKey, current);
+                setOfflineWorkMap(readOfflineWorkMap(accountName));
+              }
+            }
+
+            const submitPhotos = current.photos.map((p, idx) => uploadedMap[idx] || p);
+            const res = await apiFetch(`api/tickets/${encodeURIComponent(current.ticketId)}/work`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ticketUid: current.ticketUid,
+                requestId: current.requestId,
+                notes: current.notes,
+                photos: submitPhotos,
+                results: current.results,
+                alertFollowup: current.alertFollowup,
+              }),
+            });
+
+            if (res.ok) {
+              const latest = readOfflineItem(accountName, entryKey);
+              if (latest && latest.requestId === current.requestId && latest.savedAt === current.savedAt) {
+                removeOfflineItem(accountName, entryKey);
+                setOfflineWorkMap(readOfflineWorkMap(accountName));
+                syncedCount += 1;
+              }
+              return;
+            }
+
+            if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
+              const errPayload = (await res.json().catch(() => ({}))) as {
+                message?: string;
+                error?: string;
+              };
+              const latest = readOfflineItem(accountName, entryKey);
+              if (!latest || latest.requestId !== current.requestId || latest.savedAt !== current.savedAt) {
+                return;
+              }
+              if (
+                res.status === 422 &&
+                errPayload.error === "missing_photo_ref" &&
+                !retriedMissingPhoto &&
+                Object.keys(uploadedMap).length > 0 &&
+                latest.photos.some((p) => p.trim().toLowerCase().startsWith("data:image/"))
+              ) {
+                const newReqId =
+                  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                    ? crypto.randomUUID()
+                    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+                writeOfflineItem(accountName, entryKey, {
+                  ...latest,
+                  requestId: newReqId,
+                  uploadedPhotoUrls: {},
+                });
+                setOfflineWorkMap(readOfflineWorkMap(accountName));
+                await attemptSubmit(true);
+                return;
+              }
+              writeOfflineItem(accountName, entryKey, {
+                ...latest,
+                status: "conflict",
+                conflictReason:
+                  errPayload.message || errPayload.error || "工单状态已变化，无法自动提交。",
+              });
+              setOfflineWorkMap(readOfflineWorkMap(accountName));
+              conflictCount += 1;
+            }
+          };
+
+          try {
+            await attemptSubmit(false);
+          } catch {
+            // Keep queued entry with original local photo bytes intact for next attempt
+          }
+        });
       }
       if (syncedCount > 0) {
         await refreshFromServer(true);
@@ -949,7 +1034,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     } finally {
       resumingOfflineRef.current = false;
     }
-  }, [accountName, offlineKey, refreshFromServer, showToast, t]);
+  }, [accountName, refreshFromServer, showToast, t]);
 
   const resetWorkspace = useCallback(
     async (mode: "blank" | "uninitialized" = "blank") => {
@@ -963,15 +1048,18 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.message || "重置工作区失败。");
       }
-      if (offlineKey) {
-        writeOfflineWorkMap(offlineKey, {});
-        setOfflineWorkMap({});
+      const existing = readOfflineWorkMap(accountName);
+      for (const [k, v] of Object.entries(existing)) {
+        if (v.status !== "conflict") {
+          removeOfflineItem(accountName, k);
+        }
       }
+      setOfflineWorkMap(readOfflineWorkMap(accountName));
       serverRevisionRef.current = 0;
       await refreshFromServer(true);
       showToast(mode === "blank" ? "已重置为空白生产工作区。" : "工作区已清空为未初始化状态。");
     },
-    [accountName, offlineKey, refreshFromServer, showToast]
+    [accountName, refreshFromServer, showToast]
   );
 
   const transitionTicket = useCallback(
@@ -1142,8 +1230,12 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     const onStorage = (ev: StorageEvent) => {
-      if (offlineKey && ev.key === offlineKey) {
-        setOfflineWorkMap(readOfflineWorkMap(offlineKey));
+      if (
+        ev.key === null ||
+        (legacyOfflineKey && ev.key === legacyOfflineKey) ||
+        (itemPrefix && ev.key.startsWith(itemPrefix))
+      ) {
+        setOfflineWorkMap(readOfflineWorkMap(accountName));
       }
     };
     window.addEventListener("storage", onStorage);
@@ -1152,7 +1244,7 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("storage", onStorage);
     };
-  }, [offlineKey, refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
+  }, [accountName, itemPrefix, legacyOfflineKey, refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
 
   useEffect(() => {
     if (!accountName) return;
