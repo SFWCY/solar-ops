@@ -1,5 +1,6 @@
 """Unified normalized SQLite persistence layer for Solar Ops."""
 
+import hashlib
 import json
 import os
 import re
@@ -275,23 +276,45 @@ def bump_revision(conn: sqlite3.Connection, initialized: bool = True) -> int:
     return next_rev
 
 
-def get_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str):
+class IdempotencyMismatchError(Exception):
+    """Raised when an idempotency key is reused with different business payload."""
+
+
+def hash_payload(data) -> str:
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def get_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str, payload_hash: str = ""):
     clean = (key or "").strip()[:128]
     if not clean:
         return None
     row = conn.execute(
-        "SELECT status_code, response_json FROM idempotency_keys WHERE key=? AND endpoint=?",
+        "SELECT status_code, response_json, payload_hash FROM idempotency_keys WHERE key=? AND endpoint=?",
         (clean, endpoint),
     ).fetchone()
     if not row:
         return None
+    stored_hash = row["payload_hash"] or ""
+    if stored_hash and payload_hash and stored_hash != payload_hash:
+        raise IdempotencyMismatchError("idempotency_payload_mismatch")
+    if (not stored_hash) and payload_hash:
+        raise IdempotencyMismatchError("idempotency_payload_mismatch")
     try:
         return json.loads(row["response_json"]), int(row["status_code"])
     except Exception:
         return None
 
 
-def save_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str, status_code: int, payload: dict):
+def save_idempotent_response(
+    conn: sqlite3.Connection,
+    key: str,
+    endpoint: str,
+    status_code: int,
+    payload: dict,
+    payload_hash: str = "",
+):
     clean = (key or "").strip()[:128]
     if not clean:
         return
@@ -299,11 +322,11 @@ def save_idempotent_response(conn: sqlite3.Connection, key: str, endpoint: str, 
     conn.execute("DELETE FROM idempotency_keys WHERE created_at < ?", (now_ts - 30 * 86400,))
     conn.execute(
         """
-        INSERT INTO idempotency_keys (key, endpoint, status_code, response_json, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO idempotency_keys (key, endpoint, status_code, response_json, payload_hash, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(key) DO NOTHING
         """,
-        (clean, endpoint, int(status_code), json.dumps(payload, ensure_ascii=False), now_ts),
+        (clean, endpoint, int(status_code), json.dumps(payload, ensure_ascii=False), payload_hash, now_ts),
     )
 
 
@@ -1089,6 +1112,7 @@ def _create_schema(conn: sqlite3.Connection):
             endpoint TEXT NOT NULL,
             status_code INTEGER NOT NULL,
             response_json TEXT NOT NULL,
+            payload_hash TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL
         );
         """
@@ -1187,6 +1211,9 @@ def _ensure_schema_upgrades(conn: sqlite3.Connection, now_ts: int):
     st_cols = {r["name"] for r in conn.execute("PRAGMA table_info(construction_stage_entries)").fetchall()}
     if "version" not in st_cols:
         conn.execute("ALTER TABLE construction_stage_entries ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+    id_cols = {r["name"] for r in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()}
+    if "payload_hash" not in id_cols:
+        conn.execute("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "INSERT OR IGNORE INTO meta (key, value) VALUES ('workspace_id', ?)",
         (secrets.token_hex(12),),

@@ -53,7 +53,7 @@ export const TicketDetailPage: React.FC = () => {
 
   const site = getSite(ticket.siteId);
   const nav = googleNavUrl(site);
-  const draft = getDraft(ticket.id);
+  const draft = getDraft(ticket.id, ticket.uid);
   const photos = (ticket.photos || []).filter(isSafePhotoSrc);
 
   const stages: { key: string; label: string }[] = [

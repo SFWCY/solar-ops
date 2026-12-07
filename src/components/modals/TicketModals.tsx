@@ -548,7 +548,7 @@ export const FieldWorkModal: React.FC = () => {
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const draft = getDraft(ticket.id);
+    const draft = getDraft(ticket.id, ticket.uid);
     const isLegacyDraft = Boolean(draft && draft.version !== 2 && ticket.checks.length > 0);
     setLegacyDraftHint(isLegacyDraft);
     setResults(
@@ -591,7 +591,11 @@ export const FieldWorkModal: React.FC = () => {
   const handleSaveDraft = () => {
     if (uploadingCount > 0) return;
     try {
-      writeDraft(ticket.id, { version: 2, notes, photos, alert: alertFollowup, results });
+      writeDraft(
+        ticket.id,
+        { version: 2, ticketUid: ticket.uid, notes, photos, alert: alertFollowup, results },
+        ticket.uid
+      );
       setLegacyDraftHint(false);
       showToast("现场草稿已保存在此浏览器");
     } catch (err) {
@@ -641,7 +645,7 @@ export const FieldWorkModal: React.FC = () => {
           status: "pending",
         });
       }
-      clearDraft(ticket.id);
+      clearDraft(ticket.id, ticket.uid);
       if (alertFollowup && isOnline) {
         setModal({ type: "ticket-form", siteId: ticket.siteId, parentId: ticket.id });
       } else {

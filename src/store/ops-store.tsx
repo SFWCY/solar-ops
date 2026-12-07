@@ -176,15 +176,38 @@ function writeOfflineWorkMap(offlineKey: string, next: Record<string, OfflineWor
 
 function scanLegacyV17Records(accountName?: string): LegacyPendingRecord[] {
   if (!accountName || typeof localStorage === "undefined") return [];
-  const prefixes = [
-    `rixun-pending-sync-v1:${accountName}`,
-    `rixun-conflict-backups-v1:${accountName}`,
+  const prefixFamilies: { exact: string; scoped: string; label: string }[] = [
+    {
+      exact: `rixun-pending-sync:${accountName}`,
+      scoped: `rixun-pending-sync:${accountName}:`,
+      label: "v17 待同步工作区队列",
+    },
+    {
+      exact: `rixun-conflict-backup:${accountName}`,
+      scoped: `rixun-conflict-backup:${accountName}:`,
+      label: "v17 冲突备份快照",
+    },
+    {
+      exact: `rixun-pending-sync-v1:${accountName}`,
+      scoped: `rixun-pending-sync-v1:${accountName}:`,
+      label: "v17 待同步工作区队列",
+    },
+    {
+      exact: `rixun-conflict-backups-v1:${accountName}`,
+      scoped: `rixun-conflict-backups-v1:${accountName}:`,
+      label: "v17 冲突备份快照",
+    },
   ];
+  const draftPrefix = `rixun-draft-${accountName}:`;
+  const uidDraftPrefix = `rixun-draft-${accountName}:uid:`;
   const results: LegacyPendingRecord[] = [];
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
       const k = localStorage.key(i);
-      if (!k || !prefixes.some((p) => k.startsWith(p))) continue;
+      if (!k) continue;
+      const family = prefixFamilies.find((f) => k === f.exact || k.startsWith(f.scoped));
+      const isLegacyDraft = k.startsWith(draftPrefix) && !k.startsWith(uidDraftPrefix);
+      if (!family && !isLegacyDraft) continue;
       const raw = localStorage.getItem(k);
       if (!raw || raw === "[]" || raw === "{}") continue;
       let savedAt: number | undefined;
@@ -197,7 +220,7 @@ function scanLegacyV17Records(accountName?: string): LegacyPendingRecord[] {
       }
       results.push({
         storageKey: k,
-        label: k.includes("conflict-backups") ? "v17 冲突备份快照" : "v17 待同步工作区队列",
+        label: family ? family.label : "旧版未绑定工单草稿",
         rawJson: raw,
         savedAt,
       });
@@ -433,9 +456,9 @@ interface OpsContextValue {
   getTicket: (id: string | undefined) => Ticket | undefined;
   getPlan: (id: string | undefined) => Plan | undefined;
   getBuild: (siteId: string | undefined) => OpsDatabase["construction"][number] | undefined;
-  getDraft: (ticketId: string) => WorkDraft | null;
-  writeDraft: (ticketId: string, draft: WorkDraft) => void;
-  clearDraft: (ticketId: string) => void;
+  getDraft: (ticketId: string, ticketUid?: string) => WorkDraft | null;
+  writeDraft: (ticketId: string, draft: WorkDraft, ticketUid?: string) => void;
+  clearDraft: (ticketId: string, ticketUid?: string) => void;
   transitionTicket: (ticketId: string, target: TicketStatus, reason?: string) => Promise<boolean>;
   generatePlans: (manual?: boolean) => Promise<void>;
   reminders: ReminderItem[];
@@ -770,15 +793,28 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
 
   const resumeOfflineWork = useCallback(async () => {
     if (!accountName || !offlineKey || (typeof navigator !== "undefined" && !navigator.onLine)) return;
-    const currentMap = readOfflineWorkMap(offlineKey);
-    const ids = Object.keys(currentMap).filter((id) => currentMap[id]?.status !== "conflict");
+    const initialMap = readOfflineWorkMap(offlineKey);
+    const ids = Object.keys(initialMap).filter((id) => initialMap[id]?.status !== "conflict");
     if (ids.length === 0) return;
     let syncedCount = 0;
     let conflictCount = 0;
-    const workingMap = { ...currentMap };
     for (const id of ids) {
-      const item = workingMap[id];
+      const item = initialMap[id];
       if (!item) continue;
+      if (!item.ticketUid) {
+        const latestMap = readOfflineWorkMap(offlineKey);
+        const cur = latestMap[id];
+        if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) continue;
+        latestMap[id] = {
+          ...cur,
+          status: "conflict",
+          conflictReason: "旧版离线记录缺少工单唯一标识，无法自动确认归属，请人工核对后处理。",
+        };
+        writeOfflineWorkMap(offlineKey, latestMap);
+        setOfflineWorkMap(latestMap);
+        conflictCount += 1;
+        continue;
+      }
       try {
         const uploadedPhotos: string[] = [];
         for (const p of item.photos) {
@@ -800,25 +836,30 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
             alertFollowup: item.alertFollowup,
           }),
         });
+        const latestMap = readOfflineWorkMap(offlineKey);
+        const cur = latestMap[id];
+        if (!cur || cur.requestId !== item.requestId || cur.savedAt !== item.savedAt) {
+          continue;
+        }
         if (res.ok) {
-          delete workingMap[id];
-          writeOfflineWorkMap(offlineKey, workingMap);
-          setOfflineWorkMap({ ...workingMap });
+          delete latestMap[id];
+          writeOfflineWorkMap(offlineKey, latestMap);
+          setOfflineWorkMap({ ...latestMap });
           syncedCount += 1;
         } else if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
           const errPayload = (await res.json().catch(() => ({}))) as {
             message?: string;
             error?: string;
           };
-          workingMap[id] = {
-            ...item,
+          latestMap[id] = {
+            ...cur,
             photos: uploadedPhotos,
             status: "conflict",
             conflictReason:
               errPayload.message || errPayload.error || "工单状态已变化，无法自动提交。",
           };
-          writeOfflineWorkMap(offlineKey, workingMap);
-          setOfflineWorkMap({ ...workingMap });
+          writeOfflineWorkMap(offlineKey, latestMap);
+          setOfflineWorkMap({ ...latestMap });
           conflictCount += 1;
         }
       } catch {
@@ -894,16 +935,28 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   );
 
   const draftKey = useCallback(
-    (id: string) => (accountName ? `rixun-draft-${accountName}:${id}` : `rixun-draft-${id}`),
+    (id: string, ticketUid?: string): string => {
+      if (accountName) {
+        return ticketUid ? `rixun-draft-${accountName}:uid:${ticketUid}` : "";
+      }
+      return `rixun-draft-${id}`;
+    },
     [accountName]
   );
 
   const getDraft = useCallback(
-    (id: string): WorkDraft | null => {
-      if (draftMemoryRef.current[id]) return draftMemoryRef.current[id];
+    (id: string, ticketUid?: string): WorkDraft | null => {
+      const k = draftKey(id, ticketUid);
+      if (!k) return null;
+      const memKey = ticketUid || id;
+      const mem = draftMemoryRef.current[memKey];
+      if (mem && (!ticketUid || !mem.ticketUid || mem.ticketUid === ticketUid)) return mem;
       try {
-        const raw = localStorage.getItem(draftKey(id));
-        return raw ? (JSON.parse(raw) as WorkDraft) : null;
+        const raw = localStorage.getItem(k);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as WorkDraft;
+        if (ticketUid && parsed.ticketUid && parsed.ticketUid !== ticketUid) return null;
+        return parsed;
       } catch {
         return null;
       }
@@ -912,18 +965,25 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
   );
 
   const writeDraft = useCallback(
-    (id: string, draft: WorkDraft) => {
-      localStorage.setItem(draftKey(id), JSON.stringify(draft));
-      draftMemoryRef.current[id] = draft;
+    (id: string, draft: WorkDraft, ticketUid?: string) => {
+      const k = draftKey(id, ticketUid);
+      if (!k) {
+        throw new Error("当前工单缺少唯一标识，请刷新页面后重试。");
+      }
+      const nextDraft: WorkDraft = ticketUid ? { ...draft, ticketUid } : { ...draft };
+      localStorage.setItem(k, JSON.stringify(nextDraft));
+      draftMemoryRef.current[ticketUid || id] = nextDraft;
     },
     [draftKey]
   );
 
   const clearDraft = useCallback(
-    (id: string) => {
-      delete draftMemoryRef.current[id];
+    (id: string, ticketUid?: string) => {
+      delete draftMemoryRef.current[ticketUid || id];
+      const k = draftKey(id, ticketUid);
+      if (!k) return;
       try {
-        localStorage.removeItem(draftKey(id));
+        localStorage.removeItem(k);
       } catch {
         // ignore
       }
@@ -1004,11 +1064,18 @@ export const OpsProvider: React.FC<{ phonePage: boolean; children: React.ReactNo
     };
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
+    const onStorage = (ev: StorageEvent) => {
+      if (offlineKey && ev.key === offlineKey) {
+        setOfflineWorkMap(readOfflineWorkMap(offlineKey));
+      }
+    };
+    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      window.removeEventListener("storage", onStorage);
     };
-  }, [refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
+  }, [offlineKey, refreshFromServer, reloadStaff, resumeOfflineWork, runAutoDuePlanSweep]);
 
   useEffect(() => {
     if (!accountName) return;

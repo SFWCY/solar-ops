@@ -211,6 +211,7 @@ export interface OpsDatabase {
 
 export interface WorkDraft {
   version?: number;
+  ticketUid?: string;
   notes: string;
   photos: string[];
   alert: boolean;

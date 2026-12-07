@@ -1049,13 +1049,17 @@ def save_construction_stage(site_id, stage_index):
             (site_id, stage_index),
         ).fetchone()
         current_ver = int(existing_entry["version"] or 1) if existing_entry else 0
-        if expected_ver is not None:
-            if not isinstance(expected_ver, int) or isinstance(expected_ver, bool) or expected_ver != current_ver:
-                raise ApiError(
-                    409,
-                    "stage_conflict",
-                    "该施工阶段已被他人更新，请先核对最新照片和说明后再合并保存。",
-                )
+        if (
+            expected_ver is None
+            or not isinstance(expected_ver, int)
+            or isinstance(expected_ver, bool)
+            or expected_ver != current_ver
+        ):
+            raise ApiError(
+                409,
+                "stage_conflict",
+                "缺少阶段版本或该施工阶段已被他人更新，请刷新页面核对后再保存。",
+            )
 
         old_pids = set()
         if existing_entry:
@@ -1337,22 +1341,42 @@ def submit_ticket_work(ticket_id):
     def _handle(conn, _user, body):
         req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
         endpoint_key = f"ticket_work:{ticket_id}"
+        ticket_uid = str(body.get("ticketUid") or "").strip()
+        notes = str(body.get("notes") or "").strip()[:1200]
+        photos = body.get("photos") if isinstance(body.get("photos"), list) else []
+        results = body.get("results") if isinstance(body.get("results"), list) else []
+        followup = bool(body.get("alertFollowup"))
+        req_hash = store.hash_payload(
+            {
+                "ticketUid": ticket_uid,
+                "notes": notes,
+                "photos": photos,
+                "results": results,
+                "alertFollowup": followup,
+            }
+        )
         if req_key:
-            cached = store.get_idempotent_response(conn, req_key, endpoint_key)
+            try:
+                cached = store.get_idempotent_response(conn, req_key, endpoint_key, req_hash)
+            except store.IdempotencyMismatchError:
+                raise ApiError(
+                    409,
+                    "idempotency_payload_mismatch",
+                    "原现场记录已提交且本次修改了内容，请先刷新核对工单状态。",
+                )
             if cached:
                 return cached
         tk = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
         if not tk:
             raise ApiError(404, "not_found", "工单不存在。")
-        ticket_uid = str(body.get("ticketUid") or "").strip()
-        if ticket_uid and ticket_uid != (tk["uid"] or ""):
-            raise ApiError(409, "ticket_mismatch", "原工单已失效或工作区已重置，离线记录未写入新工单。")
+        if not ticket_uid or ticket_uid != (tk["uid"] or ""):
+            raise ApiError(
+                409,
+                "ticket_mismatch",
+                "缺少有效工单唯一标识或原工单已失效，离线记录未写入新工单。",
+            )
         if tk["status"] != "working":
             raise ApiError(409, "invalid_status", "当前工单状态已变化，请刷新后重试。")
-        notes = str(body.get("notes") or "").strip()[:1200]
-        photos = body.get("photos") if isinstance(body.get("photos"), list) else []
-        results = body.get("results") if isinstance(body.get("results"), list) else []
-        followup = bool(body.get("alertFollowup"))
         checks = json.loads(tk["checks_json"] or "[]")
         if checks and (len(results) != len(checks) or any(r not in {"正常", "异常", "不适用"} for r in results)):
             raise ApiError(400, "invalid_checks", "请完成所有检查项的确认。")
@@ -1401,7 +1425,7 @@ def submit_ticket_work(ticket_id):
         rev = store.bump_revision(conn)
         resp = {"ok": True, "status": target, "revision": rev, "ticketUid": tk["uid"] or ""}
         if req_key:
-            store.save_idempotent_response(conn, req_key, endpoint_key, 200, resp)
+            store.save_idempotent_response(conn, req_key, endpoint_key, 200, resp, req_hash)
         return resp, 200
 
     return run_write_tx(_handle)
@@ -1643,15 +1667,25 @@ def update_sku(sku_id):
 def receive_stock():
     def _handle(conn, _user, body):
         req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
-        if req_key:
-            cached = store.get_idempotent_response(conn, req_key, "stock_receive")
-            if cached:
-                return cached
         sku_id = str(body.get("sku") or "").strip().upper()
         qty = body.get("qty")
         date = str(body.get("date") or "").strip()
         operator = str(body.get("operator") or "").strip()
         notes = str(body.get("notes") or "").strip()[:400]
+        req_hash = store.hash_payload(
+            {"sku": sku_id, "qty": qty, "date": date, "operator": operator, "notes": notes}
+        )
+        if req_key:
+            try:
+                cached = store.get_idempotent_response(conn, req_key, "stock_receive", req_hash)
+            except store.IdempotencyMismatchError:
+                raise ApiError(
+                    409,
+                    "idempotency_payload_mismatch",
+                    "原入库请求已入账且本次修改了入库内容，请先刷新核对已入账库存流水。",
+                )
+            if cached:
+                return cached
         if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0 or not store.valid_date(date) or date > store.today_bangkok():
             raise ApiError(400, "invalid_receive", "请填写有效的进货日期和数量。")
         if not conn.execute("SELECT 1 FROM skus WHERE id=?", (sku_id,)).fetchone():
@@ -1668,7 +1702,7 @@ def receive_stock():
         rev = store.bump_revision(conn)
         resp = {"id": move_id, "revision": rev}
         if req_key:
-            store.save_idempotent_response(conn, req_key, "stock_receive", 201, resp)
+            store.save_idempotent_response(conn, req_key, "stock_receive", 201, resp, req_hash)
         return resp, 201
 
     return run_write_tx(_handle)
@@ -1678,19 +1712,42 @@ def receive_stock():
 def issue_stock():
     def _handle(conn, _user, body):
         req_key = str(body.get("requestId") or request.headers.get("X-Idempotency-Key") or "").strip()[:128]
-        if req_key:
-            cached = store.get_idempotent_response(conn, req_key, "stock_issue")
-            if cached:
-                return cached
         install_date = str(body.get("installDate") or "").strip()
         out_date = str(body.get("date") or "").strip()
         team = str(body.get("team") or "").strip()
         operator = str(body.get("operator") or "").strip()
         notes = str(body.get("notes") or "").strip()[:400]
         expected_batch = body.get("expectedBatch")
-        expected_sites = body.get("expectedSiteIds")
         if not store.valid_date(install_date) or not store.valid_date(out_date) or out_date > store.today_bangkok():
             raise ApiError(400, "invalid_issue", "请填写有效的实际出库日期。")
+        if not isinstance(expected_batch, list) or len(expected_batch) == 0:
+            raise ApiError(409, "batch_changed", "缺少已确认的住户与套件清单，请刷新页面重新核对后再出库。")
+        confirmed = sorted(
+            (str(item.get("siteId") or ""), str(item.get("kitId") or ""))
+            for item in expected_batch
+            if isinstance(item, dict)
+        )
+        req_hash = store.hash_payload(
+            {
+                "installDate": install_date,
+                "date": out_date,
+                "team": team,
+                "operator": operator,
+                "notes": notes,
+                "expectedBatch": confirmed,
+            }
+        )
+        if req_key:
+            try:
+                cached = store.get_idempotent_response(conn, req_key, "stock_issue", req_hash)
+            except store.IdempotencyMismatchError:
+                raise ApiError(
+                    409,
+                    "idempotency_payload_mismatch",
+                    "原出库请求已入账且本次内容已变更，请先刷新核对出库流水。",
+                )
+            if cached:
+                return cached
 
         rows = conn.execute(
             """
@@ -1708,17 +1765,8 @@ def issue_stock():
             raise ApiError(409, "empty_batch", "该日没有待发料住户。")
 
         batch = [(r["site_id"], r["kit_id"]) for r in rows]
-        if isinstance(expected_batch, list):
-            confirmed = sorted(
-                (str(item.get("siteId") or ""), str(item.get("kitId") or ""))
-                for item in expected_batch
-                if isinstance(item, dict)
-            )
-            if confirmed != sorted(batch):
-                raise ApiError(409, "batch_changed", "待发料住户或套件规格已变化，请重新核对后再确认出库。")
-        elif isinstance(expected_sites, list):
-            if sorted(str(s) for s in expected_sites) != sorted(sid for sid, _ in batch):
-                raise ApiError(409, "batch_changed", "安装计划或发料状态已变化，请重新核对后提交。")
+        if confirmed != sorted(batch):
+            raise ApiError(409, "batch_changed", "待发料住户或套件规格已变化，请重新核对后再确认出库。")
 
         totals: dict[str, int] = {}
         for _sid, kit_id in batch:
@@ -1749,7 +1797,7 @@ def issue_stock():
         rev = store.bump_revision(conn)
         resp = {"id": move_id, "issuedCount": len(batch), "revision": rev}
         if req_key:
-            store.save_idempotent_response(conn, req_key, "stock_issue", 201, resp)
+            store.save_idempotent_response(conn, req_key, "stock_issue", 201, resp, req_hash)
         return resp, 201
 
     return run_write_tx(_handle)
